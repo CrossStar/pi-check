@@ -1,0 +1,187 @@
+/**
+ * pi-check：把 skill 中能由程序判断的要求，按时机交给规则程序执行。
+ * 设计见 docs/pi-check-design.pdf。本文件只负责把 pi 的事件接到 Engine 上。
+ */
+
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import { Engine, type Host, type UserEntry } from "../src/engine.ts";
+import { Store } from "../src/store.ts";
+
+const MESSAGE_TYPE = "pi-check";
+const ENTRY_TYPE = "pi-check-report";
+
+/** 注册记录与快照所在的目录，默认 pi 的配置目录。PI_CHECK_HOME 可覆盖，供测试使用。 */
+const storeBase = () => process.env.PI_CHECK_HOME ?? getAgentDir();
+
+/**
+ * 同一进程中的主会话。pi-subagents 在同一进程内启动子 agent，子 agent 的扩展实例
+ * 在主会话仍然存活时开始；据此判断，子 agent 只执行保护、tool_call 与 tool_result（设计 §9）。
+ */
+const PRIMARY = Symbol.for("pi-check.primary");
+type Global = typeof globalThis & { [PRIMARY]?: object };
+
+export default function piCheck(pi: ExtensionAPI): void {
+  if (process.env.PI_CHECK_REVIEWER === "1") return;
+
+  let ctxRef: ExtensionContext | undefined;
+  let engine: Engine | undefined;
+  const token = {};
+
+  const host: Host = {
+    isIdle: () => ctxRef?.isIdle() ?? true,
+    hasUI: () => ctxRef?.hasUI ?? false,
+    mode: () => ctxRef?.mode ?? "print",
+    isProjectTrusted: () => ctxRef?.isProjectTrusted() ?? false,
+    notify: (text, level) => {
+      if (ctxRef?.hasUI) ctxRef.ui.notify(text, level);
+      else if (level !== "info") process.stderr.write(`${text}\n`);
+    },
+    select: async (title, options) => (ctxRef?.hasUI ? ctxRef.ui.select(title, options, { blockedKind: "permission" }) : undefined),
+    setStatus: (text) => {
+      if (ctxRef?.hasUI) ctxRef.ui.setStatus("pi-check", text);
+    },
+    sendToAgent: (text, { wake }) => {
+      pi.sendMessage({ customType: MESSAGE_TYPE, content: text, display: true }, { deliverAs: "steer", triggerTurn: wake });
+    },
+    appendUserEntry: (data: UserEntry) => {
+      pi.appendEntry(ENTRY_TYPE, data);
+      if (!ctxRef?.hasUI && data.level !== "info") process.stderr.write(`[pi-check] ${data.title}\n${data.body}\n`);
+    },
+    emit: (event, data) => pi.events.emit(event, data),
+  };
+
+  pi.registerEntryRenderer<UserEntry>(ENTRY_TYPE, (entry, _options, theme) => {
+    const d = entry.data;
+    if (!d) return undefined;
+    const color = d.level === "error" ? "error" : d.level === "warning" ? "warning" : "accent";
+    return new Text(`${theme.fg(color, theme.bold(`[pi-check] ${d.title}`))}\n${theme.fg("muted", d.body)}`, 1, 0);
+  });
+
+  pi.on("session_start", async (event, ctx) => {
+    ctxRef = ctx;
+    const g = globalThis as Global;
+    const isChild = g[PRIMARY] !== undefined && g[PRIMARY] !== token;
+    if (!isChild) g[PRIMARY] = token;
+    engine = new Engine(host, new Store(storeBase()), isChild);
+    await engine.start(ctx.cwd, event.reason);
+    if (!isChild) pi.events.emit("pi-check:ready", { rules: engine.active.size });
+  });
+
+  pi.on("session_shutdown", async () => {
+    engine?.shutdown();
+    const g = globalThis as Global;
+    if (g[PRIMARY] === token) delete g[PRIMARY];
+  });
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    ctxRef = ctx;
+    const text = engine?.beforeAgentStart(event.messageType === "user");
+    if (!text) return undefined;
+    return { message: { customType: MESSAGE_TYPE, content: text, display: true } };
+  });
+
+  pi.on("tool_call", async (event, ctx) => {
+    ctxRef = ctx;
+    if (!engine) return undefined;
+    return engine.toolCall(event.toolName, event.input as Record<string, unknown>, ctx.cwd);
+  });
+
+  pi.on("tool_result", async (event, ctx) => {
+    engine?.toolResult(event.toolName, event.input, event.isError, ctx.cwd);
+    return undefined;
+  });
+
+  pi.on("turn_end", async (event, ctx) => {
+    ctxRef = ctx;
+    const message = await engine?.turnEnd();
+    if (!message) return undefined;
+    return {
+      entries: [...event.entries, { type: "custom_message", customType: MESSAGE_TYPE, content: message, display: true }],
+      continue: true,
+    };
+  });
+
+  pi.on("agent_before_settle", async (event, ctx) => {
+    ctxRef = ctx;
+    if (!engine || event.outcome === "aborted") return undefined;
+    const outcome = await engine.beforeSettle();
+    if (!outcome.message) return undefined;
+    return {
+      entries: [...event.entries, { type: "custom_message", customType: MESSAGE_TYPE, content: outcome.message, display: true }],
+      continue: outcome.continue,
+    };
+  });
+
+  pi.on("agent_settled", async (event, ctx) => {
+    ctxRef = ctx;
+    engine?.settled(event.aborted);
+  });
+
+  pi.on("session_compact", async (_event, ctx) => {
+    ctxRef = ctx;
+    await engine?.compacted();
+  });
+
+  pi.registerTool({
+    name: "check_register",
+    label: "Check Register",
+    description:
+      "注册一个 skill 的 pi-check 规则。参数是 skill 中 check/ 文件夹的绝对路径。" +
+      "返回：已生效、等待确认（用户确认后才生效）、已拒绝，或字段有误（指出哪条规则写错）。已注册时直接返回当前规则。",
+    promptSnippet: "Register a skill's pi-check rules (check/ folder) so they are enforced",
+    promptGuidelines: [
+      "Call check_register when a skill tells you to register its check/ folder; pass the absolute path of that folder.",
+      "When pi-check blocks an action or reports a rule failure, fix the problem as described; do not work around the rule or edit the rules. Raise disagreements with the user.",
+    ],
+    parameters: Type.Object({
+      path: Type.String({ description: "skill 中 check/ 文件夹的绝对路径" }),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      ctxRef = ctx;
+      if (!engine) engine = new Engine(host, new Store(storeBase()));
+      const text = await engine.register(params.path, ctx.cwd);
+      return { content: [{ type: "text", text }], details: {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "check_run",
+    label: "Check Run",
+    description:
+      "发起一条 pi-check 独立审查（manual 规则，type = agent）。立即返回：已开始、正在审查、仍然有效或已达上限。" +
+      "审查在后台运行，完成后会通知你；期间去做不改变所查内容的工作，不要等待或反复查询。",
+    promptSnippet: "Start a background pi-check independent review (name, id)",
+    promptGuidelines: [
+      "Use check_run only for review rules a skill tells you to start; after it returns 已开始, continue other work and wait for the completion notice instead of polling.",
+    ],
+    parameters: Type.Object({
+      name: Type.String({ description: "规则集名字" }),
+      id: Type.String({ description: "规则 id" }),
+    }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      ctxRef = ctx;
+      const text = engine ? await engine.agentRunReview(params.name, params.id, signal) : "pi-check 还没有启动";
+      return { content: [{ type: "text", text }], details: {} };
+    },
+  });
+
+  pi.registerCommand("check", {
+    description: "pi-check：查看规则与结果；confirm/remove/stop <name>；或运行 manual 规则 <name> <id> [参数]",
+    getArgumentCompletions: (prefix) => {
+      const words = prefix.split(/\s+/);
+      if (words.length > 1 || !engine) return null;
+      const items = ["confirm", "remove", "stop", ...engine.active.keys()].filter((v) => v.startsWith(words[0] ?? ""));
+      return items.length ? items.map((v) => ({ value: v, label: v })) : null;
+    },
+    handler: async (args, ctx) => {
+      ctxRef = ctx;
+      if (!engine) {
+        engine = new Engine(host, new Store(storeBase()));
+        await engine.start(ctx.cwd, "startup");
+      }
+      await engine.command(args);
+    },
+  });
+}

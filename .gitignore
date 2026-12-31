@@ -1,0 +1,11 @@
+# OS / editor
+.DS_Store
+*.swp
+
+# Node
+node_modules/
+*.tsbuildinfo
+dist/
+
+# 私有实验：不公开，由 experiments/context-rot 自己的 git 仓库管理
+experiments/
