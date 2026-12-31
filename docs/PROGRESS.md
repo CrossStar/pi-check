@@ -107,3 +107,13 @@
 
 - 作为 pi 包安装后在真实 TUI 中运行 check_run：审查者为 pi-subagents 子 agent，回复不含指纹，prompt 命令（PI_CHECK_REVIEW_REPLY）加上指纹写入 review/audit.md，通知写明「审查者：pi-subagents」，agent 被唤醒并读取意见。没有触发整理重试，reviews/ 中没有保存原始回复。
 - 用 `-e` 本地加载时 pi-subagents 看不到审查者类型，回退到 pi -p；测试子 agent 路径要先 push 并 `pi update`。
+
+## 远端项目与 check_request 的端到端验证（c7f1571）
+
+在真实 pi 中加载 pi-ssh（8505563，本地）与 pi-check，连 moon：
+- check_register 注册 script-logging 到远端项目（ssh://moon…），确认界面正常。
+- 远端写缺 START、pipefail 的 train.sh：`script-logging/lint@moon` 报出 3 条问题，送达 agent。
+- 远端 protect.deny：写 experiments/main/result.json 被拦下，提示「（远端 moon）受规则集 guard 保护」。
+- 本机 check_request：agent 请求 approve 后继续；状态栏「待你决定 1」；/check requests 中 e 改参数（中文输入正常）后运行，结果回告并唤醒 agent。
+- 已知小问题：只有 protect、没有规则的规则集，确认后显示「0 条规则」，agent 误以为没有作用。
+
