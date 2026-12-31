@@ -52,3 +52,8 @@
 ## 下一步
 
 在 TUI 中试用，按体验调整确认对话框（规则多时可能过长，可考虑改为 `ui.custom` 的可滚动视图）。
+
+## 审查改用 pi-subagents 的端到端验证（5bb4bc6）
+
+- 作为 pi 包安装后在真实 TUI 中运行 check_run：审查者为 pi-subagents 子 agent，回复不含指纹，prompt 命令（PI_CHECK_REVIEW_REPLY）加上指纹写入 review/audit.md，通知写明「审查者：pi-subagents」，agent 被唤醒并读取意见。没有触发整理重试，reviews/ 中没有保存原始回复。
+- 用 `-e` 本地加载时 pi-subagents 看不到审查者类型，回退到 pi -p；测试子 agent 路径要先 push 并 `pi update`。
