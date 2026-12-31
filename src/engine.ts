@@ -31,6 +31,7 @@ import {
   realPath,
 } from "./project.ts";
 import { checkStillValid, runReview, type ReviewResult } from "./review.ts";
+import { PiPrintReviewer, type Reviewer } from "./reviewer.ts";
 import { clip, clipAll, PER_RULE_LIMIT, runScript, substitute, type RunResult, type Vars } from "./runner.ts";
 import { matchCommands, programWords, splitArgs, splitCommandWords } from "./shell.ts";
 import type { RuleSetRecord, Store } from "./store.ts";
@@ -58,6 +59,8 @@ export interface Host {
   /** 只给用户看的记录（不进入上下文）。 */
   appendUserEntry(data: UserEntry): void;
   emit(event: string, data: unknown): void;
+  /** 执行审查者；不提供时另起 pi -p（PiPrintReviewer） */
+  reviewer?: Reviewer;
 }
 
 export interface UserEntry {
@@ -114,6 +117,7 @@ export class Engine {
 
   readonly host: Host;
   readonly store: Store;
+  private readonly defaultReviewer = new PiPrintReviewer();
   /** 由 pi-subagents 启动的子 agent：只执行保护、tool_call 与 tool_result */
   readonly isChild: boolean;
 
@@ -122,6 +126,10 @@ export class Engine {
     this.store = store;
     this.isChild = isChild;
     this.tasks = new Tasks(() => this.updateStatus());
+  }
+
+  get reviewer(): Reviewer {
+    return this.host.reviewer ?? this.defaultReviewer;
   }
 
   // ── 生命周期 ──────────────────────────────────────────────────────────────
@@ -520,7 +528,14 @@ export class Engine {
       }
       try {
         const start = Date.now();
-        const res = await runReview({ action: f.rule.do as AgentDo, vars: this.vars(f.active), signal });
+        const res = await runReview({
+          action: f.rule.do as AgentDo,
+          vars: this.vars(f.active),
+          signal,
+          reviewer: this.reviewer,
+          label: f.key,
+          saveDir: this.store.reviewsDir(project.worktreeKey),
+        });
         this.record(f, initiator, res.status, res.message, Date.now() - start);
         if (!this.disposed) this.deliverReview(f, initiator, res);
       } finally {
@@ -608,6 +623,9 @@ export class Engine {
       }
     }
     const tasks = this.tasks.list();
+    if ([...this.active.values()].some((a) => a.ruleSet.rules.some((r) => r.do.type === "agent"))) {
+      lines.push("", `审查者：${this.reviewer.describe()}`);
+    }
     if (tasks.length) {
       lines.push("", "后台任务：");
       for (const t of tasks) lines.push(`  #${t.id} ${t.key}（${t.kind === "review" ? "审查" : "规则程序"}，${elapsed(t.startedAt)}）  停止：/check stop ${t.key.replace("/", " ")}`);

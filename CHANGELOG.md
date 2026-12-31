@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- 独立审查的审查者抽成 `Reviewer` 接口（`src/reviewer.ts`）。装了 pi-subagents 时用它的子 agent `pi-check-reviewer` 审查，过程在界面中可见；不可用时回退到 `pi -p`。`/check` 与审查通知写明用的是哪一个。
+- 审查第 4 步改为由 `prompt` 命令生成最终文件：带 `PI_CHECK_REVIEW_REPLY=<回复文件>` 运行，退出码 0 时输出 `output` 的完整内容，3 表示缺内容。机器用的元数据（指纹）由程序加，不再要求审查者照抄。不兼容旧约定。
+- 回复缺内容时交回审查者整理一次格式；仍不合格、审查期间内容改过或规则程序出错时，原始回复保存在 `<agentDir>/pi-check/reviews/`，不再丢失。
+
 - 确认规则集改为可滚动的列表界面：每条规则一行概括，选中后在下方查看全文；高度不超过终端。
 
 - 按 `docs/pi-check-design.pdf` 实现插件：注册与快照、七种事件、script 与 agent 两种规则、保护、后台任务、独立审查、`/check` 命令与通知。

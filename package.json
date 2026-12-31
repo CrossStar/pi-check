@@ -10,6 +10,7 @@
   "files": [
     "extensions",
     "src",
+    "agents",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
@@ -17,7 +18,12 @@
   "pi": {
     "extensions": [
       "./extensions/index.ts"
-    ]
+    ],
+    "subagents": {
+      "agents": [
+        "./agents"
+      ]
+    }
   },
   "scripts": {
     "check": "tsc --noEmit",

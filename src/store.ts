@@ -6,6 +6,7 @@
  *     snapshots/<hash>/         确认时 check/ 文件夹的完整副本，规则从这里运行
  *     state/<worktree>.json     每个 worktree 的检查结果：上次通过时的文件指纹、未完成的后台任务
  *     locks/<worktree>.review   每个 worktree 同时只有一个审查
+ *     reviews/<worktree>/       没能写入 output 的审查回复（过期、格式不对、规则程序出错时保存，不丢内容）
  */
 
 import { createHash } from "node:crypto";
@@ -133,6 +134,11 @@ export class Store {
     fn(s);
     writeJsonAtomic(this.statePath(worktreeKey), s);
     return s;
+  }
+
+  /** 没能写入 output 的审查回复存放在这里 */
+  reviewsDir(worktreeKey: string): string {
+    return join(this.root, "reviews", hashKey(worktreeKey));
   }
 
   lockPath(worktreeKey: string): string {

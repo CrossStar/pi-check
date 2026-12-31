@@ -8,6 +8,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { confirmText } from "../src/confirm.ts";
 import { Engine, type Host, type UserEntry } from "../src/engine.ts";
+import { PiPrintReviewer, SubagentReviewer } from "../src/reviewer.ts";
 import { Store } from "../src/store.ts";
 import { showConfirm } from "./confirm-view.ts";
 
@@ -30,6 +31,14 @@ export default function piCheck(pi: ExtensionAPI): void {
   let ctxRef: ExtensionContext | undefined;
   let engine: Engine | undefined;
   const token = {};
+
+  // 审查者：pi-subagents 可用（收到 subagents:ready，且在 TUI/RPC 界面）时用子 agent，审查过程在界面中可见；
+  // 否则另起 pi -p。必须在工厂函数中订阅，subagents:ready 在 pi-subagents 的 session_start 中发出。
+  const reviewer = new SubagentReviewer({
+    events: pi.events,
+    fallback: new PiPrintReviewer(),
+    mode: () => ctxRef?.mode ?? "print",
+  });
 
   const host: Host = {
     isIdle: () => ctxRef?.isIdle() ?? true,
@@ -60,6 +69,7 @@ export default function piCheck(pi: ExtensionAPI): void {
       if (!ctxRef?.hasUI && data.level !== "info") process.stderr.write(`[pi-check] ${data.title}\n${data.body}\n`);
     },
     emit: (event, data) => pi.events.emit(event, data),
+    reviewer,
   };
 
   pi.registerEntryRenderer<UserEntry>(ENTRY_TYPE, (entry, _options, theme) => {
