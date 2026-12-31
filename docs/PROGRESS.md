@@ -53,6 +53,40 @@
 
 在 TUI 中试用，按体验调整确认对话框（规则多时可能过长，可考虑改为 `ui.custom` 的可滚动视图）。
 
+## 远端项目（消费 pi-ssh 的中立协议）
+
+目标：规则对 pi-ssh 远端编辑的文件同样生效，不再「远端编辑静默合格」。只消费 `pi.events` 上的 `remote:rpc:ping/state/exec` 与广播 `remote:state`，不导入 pi-ssh。
+
+关键决策：
+- 「位置」接口 `Site`（src/site.ts）：`hashGlobs`、`hashFiles`、`run`/`runMany`、`realPath`、`here`、`ruleDirs`、`copyState`、`writeCopy`。`LocalSite` 就是原来的代码；`RemoteSite`（src/remote.ts）走 exec。
+- Engine 按作用域（项目 + 位置 + 规则集 + seen）运行：本机一个，远端按 worktreeKey `ssh://<host><根目录>` 各一个；repoKey 是 `ssh://<host><git 公共目录>`。规则的 key 在远端作用域中加 `@<host>`，通过记录、后台任务不与本机混用。
+- 求项目：一次 exec 还原多个路径（`realpath -m` 加 `git rev-parse --show-toplevel/--git-common-dir`），按「主机 + 目录」缓存；`remote:state` 广播（cd、重连）时作废。不是 git 时，在 cwd 之内的文件属于 cwd 这个项目。
+- 运行：同一位置的多条规则合成一个 bash 脚本，经 stdin 传给 `exec /bin/bash -s`（参数不受 128 KB 限制），每批后输出 `__PI_CHECK_EXIT_<nonce>__=<序号>:<码>`，nonce 每次随机，规则程序伪造不了。{here} 缺失时输出 MISSING 标记，上传后只重跑缺快照的规则。规则的 stdin 是 /dev/null（脚本自己经 stdin 送达）。
+- 快照：不单独检查。直接运行，缺快照时上传（tar.gz + base64，解到临时目录再 `mv -T`）再跑；连上远端时后台预热一次。
+- pi-ssh 的三处细节：未连接时 exec 回复 `not connected` → 规则没有执行并告诉 agent；cwd 进不去时 `exitCode 1` 且没有标记 → 「规则程序没能运行」并附 stderr；卸载时广播 `{connected:false}` → 按断开处理。
+- 探测：pi-ssh 可能比 pi-check 晚注册，所以会话开始与每次用户输入（还没找到提供者时）各 ping 一次；tool_call 最多等探测 50 ms。另外 `remote:state` 广播本身就表示有提供者。
+- 远端工具的 tool_call 用 toolCallId 记下「执行前已按远端检查」；结果带 sshHost 但执行前没按远端检查（当时不知道连上了）、且该文件有保护或 tool_call 规则时，告诉 agent 请用户核对。
+- 远端不执行：timer（本机定时器不跟踪远端作用域）、type = agent（审查者在本地）。`/check` 中注明，第一次遇到时通知一次。
+
+时延（moon 登录节点，经系统 ssh 每次新建连接测，含握手；pi-ssh 复用连接，会更快）：
+- 求项目根目录 1 次 exec，约 0.3 s；按目录缓存。
+- tool_call：根目录已缓存时 1 次 exec（保护只在本机匹配，不往返；有 tool_call 规则时运行 1 次）；第一次到一个新目录 +1 次。只有 protect、没有 tool_call 规则时，缓存命中就是 0 次。
+- 运行一次 lint（快照已在远端）约 0.3–0.4 s；首次上传快照约 1.1 s（运行→缺快照→上传→重跑）。
+
+验证：
+- `npm run verify`：原 89 个 + `test/remote.test.ts` 21 个，共 110 个通过。假的提供者在本机临时目录里真的跑 bash，并模拟 pi-ssh 的未连接与 cwd 进不去。
+- 冒烟：`node test/e2e/remote-smoke.ts moon`，10 项全部通过（求根目录、首次上传、缓存后一次 exec、新会话不上传、缺依赖 127、伪造标记、超时、批量指纹、cwd 进不去），结束后删除 /tmp/pi-check-smoke-* 与 ~/.cache/pi-check（moon 上本来没有这个目录）。
+
+失败过的方案：
+- 先 exec 检查快照是否存在再运行：tool_call 多一次往返。改为运行脚本自己检查 {here}，缺失时输出标记。
+- 标记行不带 nonce：规则程序输出一行 `__PI_CHECK_EXIT__=0:0` 就能伪造结果。
+- 冒烟第二轮「首次上传」失败：第一轮留下了快照。冒烟脚本改为自己建目录、结束时删快照。
+
+待办：
+- [ ] 真实 pi + pi-ssh 端到端（主会话做；子 agent 不能启动 pi）。
+- [ ] 远端 timer 与独立审查（需要审查者能读远端文件）。
+- [ ] 远端快照缓存没有清理：每次确认新版规则留下一份（很小）。
+
 ## 审查改用 pi-subagents 的端到端验证（5bb4bc6）
 
 - 作为 pi 包安装后在真实 TUI 中运行 check_run：审查者为 pi-subagents 子 agent，回复不含指纹，prompt 命令（PI_CHECK_REVIEW_REPLY）加上指纹写入 review/audit.md，通知写明「审查者：pi-subagents」，agent 被唤醒并读取意见。没有触发整理重试，reviews/ 中没有保存原始回复。

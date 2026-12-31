@@ -38,6 +38,35 @@ pi --no-extensions -e ./extensions/index.ts
 
 注册记录与快照放在 pi 的配置目录 `<agentDir>/pi-check/` 中，不放进项目；同一仓库的多个 worktree 共用注册，检查结果各自记录。
 
+### 远端项目（与 pi-ssh 的关系）
+
+[pi-ssh](https://github.com/CrossStar/pi-ssh) 用同名工具覆盖 read、write、edit、bash 等，连上主机后工具在远端执行，结果带 `details.sshHost`。pi-check 不导入 pi-ssh 的代码，只消费 `pi.events` 上的中立协议；任何插件实现了这个协议都可以：
+
+| 通道 | 参数 | 回复 data |
+|---|---|---|
+| `remote:rpc:ping` | 无 | `{ protocol: 1 }` |
+| `remote:rpc:state` | 无 | `{ connected, host?, cwd? }` |
+| `remote:rpc:exec` | `{ command, cwd?, stdin?, timeoutMs? }` | `{ exitCode, stdout, stderr, timedOut, truncated? }` |
+| 广播 `remote:state` | — | 同 state |
+
+会话开始（以及还没找到提供者时的每次用户输入）先 ping 再取 state，之后跟踪广播。没有回应就当作没有远端，一切与原来相同。
+
+连上远端时，远端项目的身份是「主机 + 远端项目根目录」（`git rev-parse --show-toplevel`，不是 git 时用 cwd），注册记录的键形如 `ssh://moon/mnt/home/.../proj/.git`。`check_register` 注册到当前远端 cwd 所在的远端项目；check/ 的路径仍是本机路径（skill 在本机）。
+
+| 规则 | 远端 |
+|---|---|
+| protect.deny / ask、项目副本保护 | 执行前按远端路径匹配（相对路径按远端 cwd 解析，`..` 与软链接在远端还原） |
+| tool_call（edit、command）、用户专用命令 | 执行前在远端运行；同一次调用的规则合并成一次 exec |
+| tool_result | 带 `details.sshHost` 的编辑在 turn_end 按「主机 + 根目录」分组，一次 exec 运行 |
+| agent_settled、停下时补查 | 远端有操作时，一次 exec 批量求指纹（`git ls-files` / `find` + `sha256sum`），只传改过的文件 |
+| session_start、session_compact、`/check <name> <id>` | 在远端运行（session_start 在连上远端项目时运行一次） |
+| timer | 远端不执行（只在本机项目）；`/check` 中注明，第一次遇到时通知一次 |
+| type = agent（独立审查） | 远端不执行：审查者在本地，读不到远端文件；`check_run` 报「远端项目暂不支持独立审查」 |
+
+规则程序在远端运行：快照（tests/ 除外）按内容哈希缓存在远端 `~/.cache/pi-check/snapshots/<hash>/`，缺失时 tar.gz + base64 经 stdin 上传，解到临时目录再 `mv` 到位；`copy_to_project` 的规则集用远端项目里的 `checks/<name>/`。退出码只认带随机 nonce 的标记行，缺标记（cwd 进不去、连接断了）按「规则程序没能运行」处理；远端缺依赖（退出码 127）按「规则程序出错」处理。
+
+远端编辑不会静默合格：远端没连上、exec 失败、求不出项目时，明确告诉 agent 这些规则没有执行以及原因；tool_call 此时按规则程序出错处理（问用户是否放行，无法询问时拦下）。远端没有注册任何规则集的项目，pi-check 什么都不做，也不发请求。
+
 ## 代码结构
 
 | 路径 | 内容 |
@@ -56,7 +85,11 @@ pi --no-extensions -e ./extensions/index.ts
 | `src/tasks.ts` | 后台任务：同一条规则只运行一个，再次触发合并 |
 | `src/store.ts` | 注册记录、检查结果与审查锁的存储 |
 | `src/project.ts` | 项目根目录、真实路径与文件指纹 |
-| `test/` | 单元测试与按验收标准组织的测试 |
+| `src/site.ts` | 「位置」接口：求指纹、运行规则、项目副本、路径还原；本机实现 |
+| `src/remote.ts` | 远端：中立协议的客户端、远端脚本的生成与解析、远端位置 |
+| `src/rpc.ts` | `pi.events` 上的跨插件 RPC（pi-subagents 与远端协议共用） |
+| `test/` | 单元测试与按验收标准组织的测试；`test/remote.test.ts` 用假的远端提供者在本机真实运行 |
+| `test/e2e/remote-smoke.ts` | 经 `ssh <主机>` 冒烟测试远端脚本（自行建立并清理临时目录与快照） |
 
 ## 开发
 
@@ -71,6 +104,7 @@ npm run verify   # 类型检查 + 测试
 - 子 agent 的识别：pi-subagents 在同一进程中启动子 agent，pi-check 把同一进程中后启动、而主会话仍然存活的实例当作子 agent。
 - 审查者：设计中是另起的 pi 进程。现在 pi-subagents 可用时改用它的子 agent（经 `pi.events` 的 `subagents:rpc:spawn`），不可用、print/json 模式、规则指定了非默认的 `tools`、或调用失败时回退到 `pi -p`。设计原则「不依赖其他插件」仍成立：pi-subagents 是可选的。
 - 审查第 4 步：设计中是把回复原样写入 `output`，再运行 `prompt` 看是否有效，格式不对就恢复旧文件。实际中审查者常漏抄指纹，整份审查白做。现在改为由 `prompt` 命令在 `PI_CHECK_REVIEW_REPLY` 模式下生成最终文件（它加指纹）；它报告缺内容时把说明交回审查者整理一次格式（不重新审查）；仍不行、审查期间内容改过、或规则程序出错时，原始回复存到 `<agentDir>/pi-check/reviews/<worktree>/`，通知中有路径。`prompt` 是任务文件时仍原样写入。
+- 远端项目（设计之外）：见上文「远端项目」。timer 与独立审查只在本机项目中执行。
 - 命令匹配按设计先去掉引号，所以 `echo "git push --force"` 中的文字也会被匹配；这是有意的取舍，宁可多拦。
 
 ## License

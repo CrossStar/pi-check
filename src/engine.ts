@@ -158,6 +158,7 @@ export class Engine {
   remoteWork: Promise<void> = Promise.resolve();
   /** 正在进行的探测；tool_call 等它完成，免得在探测期间把远端编辑当作本机 */
   private probing?: Promise<unknown>;
+  private remoteStarted = false;
 
   readonly host: Host;
   readonly store: Store;
@@ -215,7 +216,16 @@ export class Engine {
    */
   private probeRemote(): void {
     const remote = this.host.remote;
-    if (!remote || remote.available || this.probing) return;
+    if (!remote || this.probing) return;
+    if (remote.available) {
+      // 已经找到提供者（同一个 EventRemote 在会话之间共用）：按当前状态处理
+      if (!this.remoteStarted && remote.state().connected) {
+        this.remoteStarted = true;
+        this.remoteWork = this.remoteWork.then(() => this.onRemoteConnected()).catch(() => {});
+      }
+      return;
+    }
+    this.remoteStarted = true;
     const p = (async () => {
       const s = await remote.probe();
       // 探测前已经连上（状态没有变化，不会触发 onChange）
@@ -374,6 +384,8 @@ export class Engine {
   private async cwdScope(): Promise<{ scope?: Scope; error?: string; conn?: Connected }> {
     const conn = this.connected();
     if (!conn) return {};
+    // 这台主机上没有注册任何规则集：不发请求，与没装插件时相同
+    if (!this.hostHasRecords(conn.host)) return { conn };
     const r = await this.locate(conn.host, conn.cwd, []);
     if (!r.ok) return { error: r.error, conn };
     return { ...(r.cwdScope ? { scope: r.cwdScope } : {}), conn };
@@ -386,7 +398,12 @@ export class Engine {
     if (!conn || !this.hostHasRecords(conn.host)) return this.updateStatus();
     const { scope } = await this.cwdScope();
     this.updateStatus();
-    if (!scope || scope.started || scope.active.size === 0) return;
+    if (!scope) return;
+    // 预热：确认快照已在远端，之后的 tool_call 只需一次往返
+    for (const a of scope.active.values()) {
+      if (!a.record.copyToProject && a.ruleSet.rules.some((r) => r.do.type === "script")) void (scope.site as RemoteSite).ensureSnapshot(a);
+    }
+    if (scope.started || scope.active.size === 0) return;
     scope.started = true;
     await this.reportStaleness(scope);
     const parts = await this.runContextRules(scope, "session_start");
@@ -1112,7 +1129,7 @@ export class Engine {
     let scope = this.local as Scope;
     const conn = this.connected();
     if (conn) {
-      const r = await this.cwdScope();
+      const r = await this.locate(conn.host, conn.cwd, []).then((l) => (l.ok ? { scope: l.cwdScope, error: undefined } : { scope: undefined, error: l.error }));
       if (!r.scope) return `已拒绝：已连上远端 ${conn.host}，但求不出远端项目${r.error ? `（${r.error}）` : ""}。`;
       scope = r.scope;
     }

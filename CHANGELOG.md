@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- 远端项目：消费 `pi.events` 上的中立协议（`remote:rpc:ping/state/exec` 与广播 `remote:state`，pi-ssh 提供），规则对远端编辑的文件同样生效。项目身份改为「主机 + 远端项目根目录」；保护、tool_call、tool_result、agent_settled、停下时补查、session_start/compact 与 manual 在远端运行；timer 与独立审查暂不支持远端。远端不可用时明确告诉 agent 规则没有执行，不再静默合格。没有提供者时行为不变。
+- 引入「位置」接口（`src/site.ts`），Engine 按作用域（项目 + 位置 + 规则集）运行；跨插件 RPC 抽到 `src/rpc.ts`。
+
 - 独立审查的审查者抽成 `Reviewer` 接口（`src/reviewer.ts`）。装了 pi-subagents 时用它的子 agent `pi-check-reviewer` 审查，过程在界面中可见；不可用时回退到 `pi -p`。`/check` 与审查通知写明用的是哪一个。
 - 审查第 4 步改为由 `prompt` 命令生成最终文件：带 `PI_CHECK_REVIEW_REPLY=<回复文件>` 运行，退出码 0 时输出 `output` 的完整内容，3 表示缺内容。机器用的元数据（指纹）由程序加，不再要求审查者照抄。不兼容旧约定。
 - 回复缺内容时交回审查者整理一次格式；仍不合格、审查期间内容改过或规则程序出错时，原始回复保存在 `<agentDir>/pi-check/reviews/`，不再丢失。

@@ -6,11 +6,12 @@
  * 远端项目的身份是「主机 + 远端项目根目录」：
  *   worktreeKey = ssh://<host><根目录>，repoKey = ssh://<host><git 公共目录>（不是 git 时同根目录）。
  *
- * 发到远端的脚本都由本文件生成；规则程序的退出码只认标记行 `__PI_CHECK_EXIT__=<码>`，
+ * 发到远端的脚本都由本文件生成；规则程序的退出码只认标记行 `__PI_CHECK_EXIT_<nonce>__=<序号>:<码>`（nonce 每次随机），
  * 缺标记就当作规则程序没能运行（例如 cwd 进不去时提供者直接返回 exitCode 1）。
  */
 
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { posix } from "node:path";
 import { globsToERE } from "./glob.ts";
 import { combineHashes, type Site, type SiteRun } from "./site.ts";
@@ -160,7 +161,6 @@ export function q(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-export const EXIT_MARK = "__PI_CHECK_EXIT__=";
 const NO_COPY = "__PI_CHECK_NO_COPY__";
 const DIR_MARK = "__PI_CHECK_DIR__";
 const HOME_MARK = "__PI_CHECK_HOME__=";
@@ -294,7 +294,6 @@ export function writeCopyScript(dir: string, remove: readonly string[]): string 
   ].join("\n");
 }
 
-const MISSING_MARK = "__PI_CHECK_MISSING__=";
 
 export interface RulePlan {
   /** 远端 {here}：快照目录或项目副本 */
@@ -309,21 +308,23 @@ export interface RulePlan {
 }
 
 /**
- * 一次 exec 运行多条规则。每条规则在子 shell 中运行，每批之后输出 `__PI_CHECK_EXIT__=<序号>:<码>`，
- * 出错（非 0、3）就不再运行这条规则的后续批次；{here} 缺失时输出 `__PI_CHECK_MISSING__=<序号>`。
+ * 一次 exec 运行多条规则。每条规则在子 shell 中运行，每批之后输出 `__PI_CHECK_EXIT<nonce>__=<序号>:<码>`，
+ * 出错（非 0、3）就不再运行这条规则的后续批次；{here} 缺失时输出 `__PI_CHECK_MISSING<nonce>__=<序号>`。
  * 规则程序的标准输入是 /dev/null：脚本本身经标准输入送达，不能被规则程序读走。
  */
-export function runRulesScript(plans: readonly { index: number; plan: RulePlan }[]): string {
+export function runRulesScript(plans: readonly { index: number; plan: RulePlan }[], nonce = ""): string {
+  const exit = `__PI_CHECK_EXIT${nonce}__=`;
+  const missing = `__PI_CHECK_MISSING${nonce}__=`;
   const lines = [`if command -v timeout >/dev/null 2>&1; then pc_t() { timeout -k 2 "$@"; }; else pc_t() { shift; "$@"; }; fi`];
   for (const { index, plan } of plans) {
     lines.push("(");
-    lines.push(`  [ -f ${q(`${plan.here}/check.toml`)} ] || { printf '\\n${MISSING_MARK}%s\\n' ${index}; exit 0; }`);
+    lines.push(`  [ -f ${q(`${plan.here}/check.toml`)} ] || { printf '\\n${missing}%s\\n' ${index}; exit 0; }`);
     for (const [k, v] of Object.entries(plan.env)) lines.push(`  export ${k}=${q(v)}`);
     for (const argv of plan.batches) {
       lines.push(
         `  pc_t ${plan.timeoutSec} ${argv.map(q).join(" ")} </dev/null`,
         `  c=$?`,
-        `  printf '\\n${EXIT_MARK}%s:%s\\n' ${index} "$c"`,
+        `  printf '\\n${exit}%s:%s\\n' ${index} "$c"`,
         `  case $c in 0|3) ;; *) exit 0 ;; esac`,
       );
     }
@@ -341,10 +342,11 @@ export interface ParsedRules {
 }
 
 /** 解析运行输出：只认标记行，标记之前的标准输出属于那一批。 */
-export function parseRules(stdout: string): ParsedRules {
+export function parseRules(stdout: string, nonce = ""): ParsedRules {
   const missing = new Set<number>();
   const batches = new Map<number, { code: number; out: string }[]>();
-  const re = /\n__PI_CHECK_(EXIT|MISSING)__=(\d+)(?::(\d+))?\n/g;
+  if (!/^[A-Za-z0-9_]*$/.test(nonce)) throw new Error("nonce 只能含字母、数字与下划线");
+  const re = new RegExp(`\\n__PI_CHECK_(EXIT|MISSING)${nonce}__=(\\d+)(?::(\\d+))?\\n`, "g");
   const text = `\n${stdout}`;
   let last = 0;
   for (let m = re.exec(text); m; m = re.exec(text)) {
@@ -602,13 +604,15 @@ export class RemoteSite implements Site {
         break;
       }
       const budget = pending.reduce((n, i) => n + ((reqs[i] as SiteRun).timeoutMs + 3000) * Math.max(1, (plans[i] as RulePlan).batches.length), 0);
-      const rules = runRulesScript(pending.map((i) => ({ index: i, plan: plans[i] as RulePlan })));
+      // 标记带每次随机的 nonce：规则程序的输出伪造不了退出码
+      const nonce = `_${randomBytes(6).toString("hex")}`;
+      const rules = runRulesScript(pending.map((i) => ({ index: i, plan: plans[i] as RulePlan })), nonce);
       const r = await this.exec({ command: BASH_STDIN, stdin: rules, cwd: project.root, timeoutMs: budget }, budget + REPLY_GRACE_MS);
       if (!r.ok) {
         fill(pending, notRun(r.error));
         break;
       }
-      const parsed = parseRules(r.data.stdout);
+      const parsed = parseRules(r.data.stdout, nonce);
       const upload: number[] = [];
       for (const i of pending) {
         const plan = plans[i] as RulePlan;
