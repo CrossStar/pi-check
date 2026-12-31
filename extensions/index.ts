@@ -6,8 +6,10 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { confirmText } from "../src/confirm.ts";
 import { Engine, type Host, type UserEntry } from "../src/engine.ts";
 import { Store } from "../src/store.ts";
+import { showConfirm } from "./confirm-view.ts";
 
 const MESSAGE_TYPE = "pi-check";
 const ENTRY_TYPE = "pi-check-report";
@@ -39,6 +41,14 @@ export default function piCheck(pi: ExtensionAPI): void {
       else if (level !== "info") process.stderr.write(`${text}\n`);
     },
     select: async (title, options) => (ctxRef?.hasUI ? ctxRef.ui.select(title, options, { blockedKind: "permission" }) : undefined),
+    confirmRuleSet: async (view) => {
+      const ctx = ctxRef;
+      if (!ctx?.hasUI) return false;
+      if (ctx.mode === "tui") return showConfirm(ctx.ui, view);
+      // RPC 等没有终端组件的界面：用纯文本
+      const choice = await ctx.ui.select(confirmText(view), ["确认生效", "拒绝"], { blockedKind: "permission" });
+      return choice === "确认生效";
+    },
     setStatus: (text) => {
       if (ctxRef?.hasUI) ctxRef.ui.setStatus("pi-check", text);
     },

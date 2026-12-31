@@ -5,6 +5,7 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { buildConfirmView, type ConfirmView } from "./confirm.ts";
 import { matchesAny } from "./glob.ts";
 import {
   copyState,
@@ -49,6 +50,8 @@ export interface Host {
   isProjectTrusted(): boolean;
   notify(text: string, level: "info" | "warning" | "error"): void;
   select(title: string, options: string[]): Promise<string | undefined>;
+  /** 请用户确认规则集；true 表示确认生效。TUI 中显示成可滚动的列表，其他界面用 confirmText 的纯文本。 */
+  confirmRuleSet(view: ConfirmView): Promise<boolean>;
   setStatus(text: string | undefined): void;
   /** 发给 agent 的消息（进入上下文）。wake：agent 空闲时唤醒它。 */
   sendToAgent(text: string, opts: { wake: boolean }): void;
@@ -697,11 +700,10 @@ export class Engine {
     const rs = inspected.ruleSet;
     const src = record.confirmed && record.source === dir ? sourceState(record) : undefined;
     if (src?.kind === "same") return `已生效：${this.summary(rs)}`;
-    const changes = src?.kind === "changed" ? `\n改动的文件：\n${src.files.map((f) => `  ${f}`).join("\n")}\n` : "";
-    const replacing = record.confirmed && record.source !== dir ? `\n注意：将替换同名规则集（原来源 ${record.source}）。\n` : "";
-    const title = `pi-check：确认规则集 ${rs.name}？\n来源：${dir}\n${replacing}${changes}\n${describeRules(rs)}`;
-    const choice = await this.host.select(title, ["确认生效", "拒绝"]);
-    if (choice !== "确认生效") {
+    const changedFiles = src?.kind === "changed" ? src.files : undefined;
+    const replacing = record.confirmed && record.source !== dir ? record.source : undefined;
+    const ok = await this.host.confirmRuleSet(buildConfirmView(rs, dir, { changedFiles, replacing }));
+    if (!ok) {
       return record.confirmed ? `已拒绝：用户没有确认改动，旧规则继续生效。` : `已拒绝：用户没有确认，规则不生效。`;
     }
     const confirmed = confirmRecord(this.store, project, dir, rs);
@@ -972,19 +974,6 @@ export class Engine {
   hasProjectCopy(name: string): boolean {
     return !!this.project && existsSync(projectCopyDir(this.project, name));
   }
-}
-
-export function describeRules(rs: RuleSet): string {
-  const lines: string[] = [];
-  if (rs.protect.deny.length) lines.push(`agent 不能编辑：${rs.protect.deny.join("、")}`);
-  if (rs.protect.ask.length) lines.push(`编辑前先问用户：${rs.protect.ask.join("、")}`);
-  if (rs.copyToProject) lines.push(`确认后复制到项目的 checks/${rs.name}/（tests/ 除外），供没有 agent 时使用`);
-  for (const r of rs.rules) {
-    const what = r.do.type === "script" ? r.do.run.join(" ") : `独立审查，意见写入 ${r.do.output}`;
-    lines.push("", `【${r.id}】${r.when.event} → ${what}`);
-    if (r.note) lines.push(...r.note.split("\n").map((l) => `  ${l}`));
-  }
-  return lines.join("\n");
 }
 
 function elapsed(since: Date): string {

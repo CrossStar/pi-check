@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { confirmText } from "../src/confirm.ts";
 import { Engine, type Host, type UserEntry } from "../src/engine.ts";
 import { Store } from "../src/store.ts";
 
@@ -45,6 +46,11 @@ export function fakeHost(): FakeHost {
     select: async (title) => {
       h.selects.push(title);
       return h.answers.length ? h.answers.shift() : h.defaultAnswer;
+    },
+    confirmRuleSet: async (view) => {
+      h.selects.push(confirmText(view));
+      const answer = h.answers.length ? h.answers.shift() : h.defaultAnswer;
+      return answer === "确认生效";
     },
     setStatus: (text) => {
       h.status = text;

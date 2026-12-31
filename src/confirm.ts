@@ -1,0 +1,167 @@
+/**
+ * 确认规则集时给用户看的内容。这里只组织数据，不依赖终端界面：
+ * TUI 中由 extensions/confirm-view.ts 显示成可滚动的列表，其他界面用 confirmText 显示成纯文本。
+ */
+
+import type { EventName, Rule, RuleSet } from "./types.ts";
+
+export interface ConfirmSection {
+  /** 列表中的一行 */
+  label: string;
+  /** 列表中的第二列：什么时候执行 */
+  when?: string;
+  /** 列表中的第三列：一句话说明 */
+  summary: string;
+  /** 选中时下方显示的全文 */
+  body: string;
+  /** 需要用户特别注意（改动、替换） */
+  attention?: boolean;
+}
+
+export interface ConfirmView {
+  name: string;
+  source: string;
+  /** 标题下方的一行概况 */
+  overview: string;
+  sections: ConfirmSection[];
+}
+
+const WHEN_LABEL: Record<EventName, string> = {
+  tool_call: "操作前",
+  tool_result: "编辑后",
+  agent_settled: "停下时",
+  timer: "定时",
+  session_compact: "压缩后",
+  session_start: "会话开始",
+  manual: "手动",
+};
+
+export function buildConfirmView(
+  rs: RuleSet,
+  source: string,
+  extra: { changedFiles?: string[]; replacing?: string },
+): ConfirmView {
+  const sections: ConfirmSection[] = [];
+  if (extra.replacing) {
+    sections.push({
+      label: "替换",
+      summary: `将替换同名规则集，原来源 ${extra.replacing}`,
+      body: `确认后，规则集 ${rs.name} 改为从下面的来源运行，原来源不再使用：\n\n原来源：${extra.replacing}\n新来源：${source}`,
+      attention: true,
+    });
+  }
+  if (extra.changedFiles?.length) {
+    const n = extra.changedFiles.length;
+    sections.push({
+      label: "改动",
+      summary: `${n} 个文件与上次确认时不同`,
+      body: `与上次确认时相比，这些文件有改动。确认之前，旧规则继续生效。\n\n${extra.changedFiles.map((f) => `• ${f}`).join("\n")}`,
+      attention: true,
+    });
+  }
+  const protect = protectBody(rs);
+  if (protect) sections.push({ label: "保护", summary: protectSummary(rs), body: protect });
+  for (const r of rs.rules) {
+    sections.push({ label: r.id, when: whenLabel(r), summary: ruleSummary(r), body: ruleBody(r) });
+  }
+  const counts = [`${rs.rules.length} 条规则`];
+  if (rs.protect.deny.length + rs.protect.ask.length) counts.push(`${rs.protect.deny.length + rs.protect.ask.length} 处保护`);
+  if (rs.copyToProject) counts.push(`复制到 checks/${rs.name}/`);
+  return { name: rs.name, source, overview: counts.join(" · "), sections };
+}
+
+/** 没有 TUI 时的纯文本 */
+export function confirmText(view: ConfirmView): string {
+  const out = [`pi-check：确认规则集 ${view.name}？`, `来源：${view.source}`, view.overview];
+  for (const s of view.sections) {
+    out.push("", `【${s.label}】${s.when ? `${s.when} · ` : ""}${s.summary}`, ...s.body.split("\n").map((l) => `  ${l}`));
+  }
+  return out.join("\n");
+}
+
+function whenLabel(r: Rule): string {
+  const base = WHEN_LABEL[r.when.event];
+  if (r.do.type === "agent") return `${base} · 审查`;
+  return r.do.background ? `${base} · 后台` : base;
+}
+
+/**
+ * 规则说明的第一句。check.toml 的注释格式由 skill 决定，这里只做通用的清理：
+ * 去掉装饰线、开头的编号与规则 id、「用途：」之类的标签。
+ */
+export function ruleSummary(r: Rule): string {
+  for (const raw of r.note.split("\n")) {
+    let line = raw.replace(/[─━═—-]{2,}/g, " ").trim();
+    line = line.replace(new RegExp(`^\\d*[.、]?\\s*${escapeRegExp(r.id)}\\s*[：:]\\s*`), "");
+    line = line.replace(/^[^\s：:]{1,6}[：:]\s*/, (m) => (/^(用途|说明|目的|作用)/.test(m) ? "" : m));
+    line = line.replace(/[：:]$/, "").trim();
+    if (line) return line;
+  }
+  return r.do.type === "script" ? r.do.run.join(" ") : `独立审查，意见写入 ${r.do.output}`;
+}
+
+function ruleBody(r: Rule): string {
+  const lines: string[] = [];
+  lines.push(`时机：${describeWhen(r)}`);
+  if (r.do.type === "script") {
+    lines.push(`运行：${r.do.run.join(" ")}`);
+    lines.push(`限时 ${r.do.timeoutMs / 1000} 秒${r.do.background ? "，后台运行" : ""}`);
+  } else {
+    const prompt = typeof r.do.prompt === "string" ? r.do.prompt : r.do.prompt.join(" ");
+    lines.push(`独立审查：任务来自 ${prompt}`);
+    lines.push(`意见写入 ${r.do.output}；审查者可用工具 ${r.do.tools.join("、")}；限时 ${r.do.timeoutMs / 1000} 秒`);
+  }
+  const note = trimNote(r.note);
+  if (note) lines.push("", note);
+  return lines.join("\n");
+}
+
+function describeWhen(r: Rule): string {
+  const w = r.when;
+  switch (w.event) {
+    case "tool_call":
+      return w.command ? `运行匹配 ${w.commandSource} 的命令之前${w.unless ? `（除非匹配 ${w.unless.source}）` : ""}` : `编辑 ${w.edit.join("、")} 之前`;
+    case "tool_result":
+      return `编辑 ${w.edit.join("、")} 之后（同一轮合并运行）`;
+    case "agent_settled":
+      return w.changed ? `agent 停下时，${w.changed.join("、")} 有改动才运行` : "agent 停下时";
+    case "timer":
+      return `${w.cron ? `按 cron ${w.cron}` : `每 ${(w.everyMs ?? 0) / 1000} 秒`}${w.changed ? `，${w.changed.join("、")} 有改动才运行` : ""}`;
+    case "session_compact":
+      return "上下文压缩之后，输出放进上下文";
+    case "session_start":
+      return "会话开始时，输出放进上下文";
+    case "manual":
+      return r.do.type === "agent" ? "agent 用 check_run 或用户用 /check 发起" : "只由用户用 /check 运行";
+  }
+}
+
+/** 去掉注释开头的装饰线和空行 */
+function trimNote(note: string): string {
+  const lines = note.split("\n");
+  while (lines.length && (lines[0]?.trim() === "" || /^[─━═—\-\s\d]*[\w-]*[：:]?[^─━═—]*[─━═—]{3,}\s*$/.test(lines[0] ?? ""))) lines.shift();
+  while (lines.length && lines.at(-1)?.trim() === "") lines.pop();
+  return lines.join("\n");
+}
+
+function protectSummary(rs: RuleSet): string {
+  const parts: string[] = [];
+  if (rs.protect.deny.length) parts.push(`禁止编辑 ${rs.protect.deny.length} 处`);
+  if (rs.protect.ask.length) parts.push(`先问你 ${rs.protect.ask.length} 处`);
+  if (rs.copyToProject) parts.push("复制到项目");
+  return parts.join("，");
+}
+
+function protectBody(rs: RuleSet): string {
+  const lines: string[] = [];
+  if (rs.protect.deny.length) lines.push("agent 不能编辑：", ...rs.protect.deny.map((p) => `• ${p}`));
+  if (rs.protect.ask.length) lines.push(...(lines.length ? [""] : []), "agent 编辑前先问你：", ...rs.protect.ask.map((p) => `• ${p}`));
+  if (rs.copyToProject) {
+    lines.push(...(lines.length ? [""] : []), `确认后把规则复制到项目的 checks/${rs.name}/（tests/ 除外），供没有 agent 时使用，例如集群作业；由 agent 提交。`);
+  }
+  return lines.join("\n");
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}

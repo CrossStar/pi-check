@@ -10,8 +10,8 @@
 
 ```bash
 pi install git:github.com/CrossStar/pi-check
-# 只试一次，不写入设置
-pi -e ./extensions/index.ts
+# 只试一次，不写入设置（已安装时加 --no-extensions，否则工具重名，pi 拒绝启动）
+pi --no-extensions -e ./extensions/index.ts
 ```
 
 需要 Node 22.18 以上（直接运行 TypeScript）。没有注册规则的项目，行为与没装插件时完全一样。
@@ -37,6 +37,8 @@ pi -e ./extensions/index.ts
 | 路径 | 内容 |
 |---|---|
 | `extensions/index.ts` | 把 pi 的事件、工具和命令接到 `Engine` 上 |
+| `extensions/confirm-view.ts` | TUI 中确认规则集的界面：规则列表加可滚动的说明 |
+| `src/confirm.ts` | 确认界面的内容：每条规则的概括与全文；没有 TUI 时的纯文本 |
 | `src/engine.ts` | 核心：按事件匹配规则、运行、记录结果、决定后果；通过 `Host` 接口与 pi 交互 |
 | `src/config.ts` | 读取并校验 `check.toml` |
 | `src/registry.ts` | 注册、确认、快照与项目副本 |
