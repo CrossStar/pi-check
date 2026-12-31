@@ -8,6 +8,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { confirmText } from "../src/confirm.ts";
 import { Engine, type Host, type UserEntry } from "../src/engine.ts";
+import { EventRemote } from "../src/remote.ts";
 import { PiPrintReviewer, SubagentReviewer } from "../src/reviewer.ts";
 import { Store } from "../src/store.ts";
 import { showConfirm } from "./confirm-view.ts";
@@ -40,6 +41,9 @@ export default function piCheck(pi: ExtensionAPI): void {
     mode: () => ctxRef?.mode ?? "print",
   });
 
+  // 远端提供者（中立协议 remote:rpc:*，例如 pi-ssh）。在工厂函数中订阅，才收得到所有 remote:state 广播。
+  const remote = new EventRemote(pi.events);
+
   const host: Host = {
     isIdle: () => ctxRef?.isIdle() ?? true,
     hasUI: () => ctxRef?.hasUI ?? false,
@@ -70,6 +74,7 @@ export default function piCheck(pi: ExtensionAPI): void {
     },
     emit: (event, data) => pi.events.emit(event, data),
     reviewer,
+    remote,
   };
 
   pi.registerEntryRenderer<UserEntry>(ENTRY_TYPE, (entry, _options, theme) => {
@@ -81,6 +86,7 @@ export default function piCheck(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (event, ctx) => {
     ctxRef = ctx;
+    engine?.shutdown();
     const g = globalThis as Global;
     const isChild = g[PRIMARY] !== undefined && g[PRIMARY] !== token;
     if (!isChild) g[PRIMARY] = token;
@@ -105,11 +111,11 @@ export default function piCheck(pi: ExtensionAPI): void {
   pi.on("tool_call", async (event, ctx) => {
     ctxRef = ctx;
     if (!engine) return undefined;
-    return engine.toolCall(event.toolName, event.input as Record<string, unknown>, ctx.cwd);
+    return engine.toolCall(event.toolName, event.input as Record<string, unknown>, ctx.cwd, event.toolCallId);
   });
 
   pi.on("tool_result", async (event, ctx) => {
-    engine?.toolResult(event.toolName, event.input, event.isError, ctx.cwd);
+    engine?.toolResult(event.toolName, event.input, event.isError, ctx.cwd, (event as { details?: unknown }).details, event.toolCallId);
     return undefined;
   });
 

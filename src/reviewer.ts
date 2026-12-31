@@ -13,6 +13,7 @@
 import { existsSync } from "node:fs";
 import { execArgv } from "./runner.ts";
 import { REVIEW_TOOLS_DEFAULT } from "./types.ts";
+import { type EventBus, rpc, type RpcReply } from "./rpc.ts";
 
 export interface ReviewerRequest {
   /** 审查任务（prompt 命令的输出或任务文件的内容） */
@@ -103,11 +104,7 @@ export class PiPrintReviewer implements Reviewer {
 
 // ── pi-subagents ───────────────────────────────────────────────────────────
 
-/** pi.events 中用到的部分 */
-export interface EventBus {
-  on(event: string, handler: (data: unknown) => void): () => void;
-  emit(event: string, data: unknown): void;
-}
+export type { EventBus } from "./rpc.ts";
 
 /** pi-check 作为 pi 包安装时，经 package.json 的 pi.subagents 声明的子 agent 类型（agents/pi-check-reviewer.md） */
 export const REVIEWER_AGENT_TYPE = "pi-check-reviewer";
@@ -122,10 +119,6 @@ interface SettledEvent {
   result?: string;
   error?: string;
 }
-
-type RpcReply = { success: true; data?: unknown } | { success: false; error: string };
-
-let requestSeq = 0;
 
 export interface SubagentReviewerOptions {
   events: EventBus;
@@ -181,20 +174,7 @@ export class SubagentReviewer implements Reviewer {
   }
 
   private rpc(channel: string, params: Record<string, unknown>, timeoutMs: number): Promise<RpcReply> {
-    const requestId = `pi-check-${process.pid}-${++requestSeq}`;
-    return new Promise((resolve) => {
-      let off = () => {};
-      const timer = setTimeout(() => {
-        off();
-        resolve({ success: false, error: "没有回应" });
-      }, timeoutMs);
-      off = this.opts.events.on(`${channel}:reply:${requestId}`, (reply) => {
-        clearTimeout(timer);
-        off();
-        resolve((reply as RpcReply) ?? { success: false, error: "空回应" });
-      });
-      this.opts.events.emit(channel, { requestId, ...params });
-    });
+    return rpc(this.opts.events, channel, params, timeoutMs);
   }
 
   private stop(id: string): void {

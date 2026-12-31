@@ -19,6 +19,8 @@ export interface Project {
   /** 检查结果的键：工作树根目录的真实路径 */
   worktreeKey: string;
   isGit: boolean;
+  /** 远端项目的主机（与 details.sshHost 相同）；本机项目为 undefined */
+  host?: string;
 }
 
 function git(cwd: string, args: string[]): string | undefined {

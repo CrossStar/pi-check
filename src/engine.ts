@@ -1,14 +1,18 @@
 /**
  * pi-check 的核心：按事件匹配规则、运行、记录结果、决定后果。
  * 不直接依赖 pi，通过 Host 与 pi 交互，便于测试。各事件的语义见 docs/pi-check-design.pdf 第 4–9 节。
+ *
+ * 规则按「作用域」运行：一个作用域是一个项目加上它所在的位置（Site）与注册在该项目上的规则集。
+ *  - 本机项目：会话开始时的 cwd 所在项目，位置是 LocalSite（原来的行为）。
+ *  - 远端项目：经中立协议（Host.remote）连上远端时，按「主机 + 远端项目根目录」各一个，位置是 RemoteSite。
+ * 没有远端提供者时只有本机作用域，行为与原来完全相同。
  */
 
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { buildConfirmView, type ConfirmView } from "./confirm.ts";
 import { matchesAny } from "./glob.ts";
 import {
-  copyState,
   confirm as confirmRecord,
   inspectSource,
   loadActive,
@@ -18,22 +22,15 @@ import {
   resolveCheckDir,
   sourceState,
   type Active,
-  writeProjectCopy,
 } from "./registry.ts";
 import { nextCron, parseCron } from "./cron.ts";
-import {
-  detectProject,
-  FileHasher,
-  isInside,
-  listProjectFiles,
-  type Project,
-  projectRelative,
-  realPath,
-} from "./project.ts";
+import { detectProject, isInside, type Project, projectRelative, realPath } from "./project.ts";
+import { type DirInfo, type Remote, RemoteError, RemoteSite, remoteProject, REMOTE_CACHE } from "./remote.ts";
 import { checkStillValid, runReview, type ReviewResult } from "./review.ts";
 import { PiPrintReviewer, type Reviewer } from "./reviewer.ts";
-import { clip, clipAll, PER_RULE_LIMIT, runScript, substitute, type RunResult, type Vars } from "./runner.ts";
+import { clip, clipAll, PER_RULE_LIMIT, substitute, type RunResult, type Vars } from "./runner.ts";
 import { matchCommands, programWords, splitArgs, splitCommandWords } from "./shell.ts";
+import { combineHashes, LocalSite, type Site, type SiteRun } from "./site.ts";
 import type { RuleSetRecord, Store } from "./store.ts";
 import { type Initiator, type TaskInfo, Tasks } from "./tasks.ts";
 import { RESERVED_NAMES, type AgentDo, type EventName, type Rule, type RuleSet, type ScriptDo } from "./types.ts";
@@ -61,6 +58,8 @@ export interface Host {
   emit(event: string, data: unknown): void;
   /** 执行审查者；不提供时另起 pi -p（PiPrintReviewer） */
   reviewer?: Reviewer;
+  /** 远端提供者（中立协议 remote:rpc:*）；不提供或没有回应时当作没有远端 */
+  remote?: Remote;
 }
 
 export interface UserEntry {
@@ -79,7 +78,23 @@ export interface Report {
   durationMs?: number;
 }
 
+/** 一个项目、它所在的位置与注册在它上面的规则集 */
+export interface Scope {
+  project: Project;
+  site: Site;
+  active: Map<string, Active>;
+  /** tool_result 规则最后一次见到的文件内容（相对路径 → 哈希），用于在停下时补查 */
+  seen: Map<string, string>;
+  /** 远端：建立时记下现有文件的指纹（后台进行），补查之前等它完成 */
+  baseline?: Promise<void>;
+  /** 远端：会话开始的规则与过期提醒已处理 */
+  started: boolean;
+  /** 远端：上次停下以来有过远端操作 */
+  dirty: boolean;
+}
+
 interface Found {
+  scope: Scope;
   active: Active;
   rule: Rule;
   key: string;
@@ -93,18 +108,42 @@ export interface SettleOutcome {
 
 export type BlockDecision = { block: true; reason: string } | undefined;
 
+type Connected = { connected: true; host: string; cwd: string };
+
 const ruleKey = (name: string, id: string) => `${name}/${id}`;
 const tag = "[pi-check]";
 
+function scopeKey(scope: Scope, name: string, id: string): string {
+  return scope.project.host ? `${ruleKey(name, id)}@${scope.project.host}` : ruleKey(name, id);
+}
+
+function where(scope: Scope): string {
+  return scope.project.host ? `远端 ${scope.project.host}:${scope.project.root}` : scope.project.root;
+}
+
+function insidePosix(p: string, dir: string): boolean {
+  const rel = posix.relative(dir, p);
+  return rel === "" || (!rel.startsWith("..") && !posix.isAbsolute(rel));
+}
+
 export class Engine {
-  project?: Project;
-  active = new Map<string, Active>();
+  local?: Scope;
+  /** 本机项目上已生效的规则集（与 local.active 是同一个对象） */
+  readonly active = new Map<string, Active>();
+  /** 本次会话遇到过的远端项目：worktreeKey → 作用域 */
+  readonly remoteScopes = new Map<string, Scope>();
+  private readonly sites = new Map<string, RemoteSite>();
   readonly tasks: Tasks;
   readonly recent: Report[] = [];
-  private readonly hasher = new FileHasher();
-  /** tool_result 规则最后一次见到的文件内容（相对路径 → 哈希），用于在停下时补查 */
-  private seen = new Map<string, string>();
-  private turnEdits = new Set<string>();
+  private readonly localSite = new LocalSite();
+  private turnEdits = new Map<Scope, Set<string>>();
+  /** 本轮远端编辑：到 turn_end 再批量求项目 */
+  private remoteEdits: { host: string; path: string; cwd?: string; precheck: boolean }[] = [];
+  /** 本轮要告诉 agent 的事（规则没有执行等） */
+  private turnNotices: string[] = [];
+  /** 执行前已按远端检查过的工具调用 */
+  private remoteCalls = new Set<string>();
+  private notifiedOnce = new Set<string>();
   /** 本轮用户输入后的计数 */
   private settleContinued = false;
   private wakes = 0;
@@ -114,6 +153,11 @@ export class Engine {
   private timers: NodeJS.Timeout[] = [];
   private disposed = false;
   private inBeforeSettle = false;
+  private offRemote?: () => void;
+  /** 远端状态变化后的处理（测试中等它完成） */
+  remoteWork: Promise<void> = Promise.resolve();
+  /** 正在进行的探测；tool_call 等它完成，免得在探测期间把远端编辑当作本机 */
+  private probing?: Promise<unknown>;
 
   readonly host: Host;
   readonly store: Store;
@@ -126,6 +170,17 @@ export class Engine {
     this.store = store;
     this.isChild = isChild;
     this.tasks = new Tasks(() => this.updateStatus());
+    if (host.remote) {
+      this.offRemote = host.remote.onChange((s) => {
+        for (const site of this.sites.values()) site.invalidate();
+        if (s.connected) this.remoteWork = this.remoteWork.then(() => this.onRemoteConnected()).catch(() => {});
+        this.updateStatus();
+      });
+    }
+  }
+
+  get project(): Project | undefined {
+    return this.local?.project;
   }
 
   get reviewer(): Reviewer {
@@ -136,42 +191,72 @@ export class Engine {
 
   /** 会话开始：找到项目、加载已确认的规则集、启动定时器、运行 session_start 规则。 */
   async start(cwd: string, reason: string): Promise<void> {
-    this.project = detectProject(cwd);
+    this.setLocal(detectProject(cwd));
+    this.probeRemote();
     this.reload();
-    if (this.active.size === 0 && !this.hasRecords()) return;
+    const local = this.local as Scope;
+    if (this.active.size === 0 && !this.hasRecords(local)) return;
     if (!this.isChild) {
       this.reportUnfinished();
-      this.reportStaleness();
+      await this.reportStaleness(local);
       this.startTimers();
     }
-    this.baselineSeen();
+    await this.baselineSeen(local);
     if (!this.isChild && reason !== "reload") {
-      const parts = await this.runContextRules("session_start");
+      const parts = await this.runContextRules(local, "session_start");
       this.pendingContext.push(...parts);
     }
     this.updateStatus();
   }
 
+  /**
+   * 探测远端提供者：先 ping 再取状态，不阻塞。提供者可能比 pi-check 晚注册，
+   * 所以会话开始与每次用户输入时（还没找到提供者时）各探测一次；之后跟踪广播。
+   */
+  private probeRemote(): void {
+    const remote = this.host.remote;
+    if (!remote || remote.available || this.probing) return;
+    const p = (async () => {
+      const s = await remote.probe();
+      // 探测前已经连上（状态没有变化，不会触发 onChange）
+      if (s?.connected) this.remoteWork = this.remoteWork.then(() => this.onRemoteConnected()).catch(() => {});
+    })()
+      .catch(() => {})
+      .finally(() => {
+        if (this.probing === p) this.probing = undefined;
+      });
+    this.probing = p;
+  }
+
+  private setLocal(project: Project): void {
+    this.local = { project, site: this.localSite, active: this.active, seen: new Map(), started: true, dirty: false };
+  }
+
   /** 重新读取注册记录与快照。 */
   reload(): void {
-    this.active.clear();
-    if (!this.project) return;
+    if (this.local) this.loadScope(this.local);
+    for (const scope of this.remoteScopes.values()) this.loadScope(scope);
+  }
+
+  private loadScope(scope: Scope): void {
+    scope.active.clear();
     if (!this.host.isProjectTrusted()) return;
-    for (const record of Object.values(this.store.repo(this.project.repoKey))) {
+    for (const record of Object.values(this.store.repo(scope.project.repoKey))) {
       if (!record.confirmed) continue;
       const loaded = loadActive(this.store, record);
       if ("problem" in loaded) this.tellUser(`规则集 ${record.name} 无法加载`, loaded.problem, "error");
-      else this.active.set(record.name, loaded);
+      else scope.active.set(record.name, loaded);
     }
   }
 
-  private hasRecords(): boolean {
-    return !!this.project && Object.keys(this.store.repo(this.project.repoKey)).length > 0;
+  private hasRecords(scope: Scope | undefined): boolean {
+    return !!scope && Object.keys(this.store.repo(scope.project.repoKey)).length > 0;
   }
 
   shutdown(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.offRemote?.();
     for (const t of this.timers) clearTimeout(t);
     this.timers = [];
     const stopped = this.tasks.stopAll();
@@ -184,6 +269,7 @@ export class Engine {
 
   /** 用户输入开始一次运行时调用。返回要放进上下文的内容（会话开始、压缩之后的规则输出）。 */
   beforeAgentStart(fromUser: boolean): string | undefined {
+    this.probeRemote();
     if (fromUser) {
       this.settleContinued = false;
       this.wakes = 0;
@@ -196,22 +282,148 @@ export class Engine {
     return text;
   }
 
+  // ── 远端 ────────────────────────────────────────────────────────────────────
+
+  /** 远端已连接时返回主机与远端 cwd；没有提供者或未连接时 undefined（不发任何请求）。 */
+  private connected(): Connected | undefined {
+    const r = this.host.remote;
+    if (!r?.available) return undefined;
+    const s = r.state();
+    if (!s.connected || !s.host || !s.cwd) return undefined;
+    return s as Connected;
+  }
+
+  private site(host: string): RemoteSite {
+    let site = this.sites.get(host);
+    if (!site) {
+      site = new RemoteSite(host, this.host.remote as Remote);
+      this.sites.set(host, site);
+    }
+    return site;
+  }
+
+  /** 这台主机上有没有注册过规则集。没有时远端操作什么都不做，也不发请求。 */
+  private hostHasRecords(host: string): boolean {
+    const prefix = `ssh://${host}/`;
+    return Object.keys(this.store.readRegistry().repos).some((k) => k.startsWith(prefix));
+  }
+
+  private remoteScope(project: Project, site: RemoteSite): Scope {
+    const hit = this.remoteScopes.get(project.worktreeKey);
+    if (hit) return hit;
+    const scope: Scope = { project, site, active: new Map(), seen: new Map(), started: false, dirty: false };
+    this.remoteScopes.set(project.worktreeKey, scope);
+    this.loadScope(scope);
+    this.prepareRemote(scope);
+    return scope;
+  }
+
+  /** 新的远端作用域：后台记下现有文件的指纹；有远端不执行的规则时通知一次。 */
+  private prepareRemote(scope: Scope): void {
+    const globs = this.editGlobs(scope);
+    if (globs.length > 0) {
+      scope.baseline = (async () => {
+        const hashes = await scope.site.hashGlobs(scope.project, globs);
+        for (const [rel, h] of Object.entries(hashes)) if (!scope.seen.has(rel)) scope.seen.set(rel, h);
+      })().catch(() => {});
+    }
+    for (const a of scope.active.values()) {
+      for (const r of a.ruleSet.rules) {
+        const why = remoteUnsupported(r);
+        if (!why) continue;
+        const k = `${scope.project.worktreeKey}#${a.ruleSet.name}/${r.id}`;
+        if (this.notifiedOnce.has(k)) continue;
+        this.notifiedOnce.add(k);
+        this.tellUser(`规则 ${ruleKey(a.ruleSet.name, r.id)} 在远端不执行`, `${where(scope)}\n${why}`, "info");
+      }
+    }
+  }
+
+  /**
+   * 求远端路径所在的项目。一次 exec 还原这些路径的目录与 cwd（按主机和目录缓存）：
+   * 项目根目录是 git 顶层；不在 git 中时，在 cwd 之内的文件属于 cwd 这个项目。
+   */
+  private async locate(
+    host: string,
+    cwd: string,
+    paths: readonly string[],
+  ): Promise<{ ok: true; cwdScope?: Scope; items: { abs: string; real: string; scope?: Scope; rel?: string }[] } | { ok: false; error: string }> {
+    const site = this.site(host);
+    const dirs = paths.map((p) => posix.dirname(p));
+    const r = await site.resolvePaths([...dirs, cwd]);
+    if (!r.ok) return r;
+    const cwdInfo = r.infos.get(cwd) as DirInfo;
+    const scopeOf = (info: DirInfo, real: string): Scope | undefined => {
+      if (info.top) return this.remoteScope(remoteProject(host, info.top, info.common), site);
+      if (!cwdInfo.top && insidePosix(real, cwdInfo.real)) return this.remoteScope(remoteProject(host, cwdInfo.real, undefined), site);
+      return undefined;
+    };
+    const cwdScope = scopeOf(cwdInfo, cwdInfo.real);
+    const items = paths.map((abs, i) => {
+      const info = r.infos.get(dirs[i] as string) as DirInfo;
+      const real = posix.join(info.real, posix.basename(abs));
+      const scope = scopeOf(info, real);
+      const rel = scope ? posix.relative(scope.project.root, real) : undefined;
+      const inside = rel !== undefined && rel !== "" && !rel.startsWith("..") && !posix.isAbsolute(rel);
+      return { abs, real, ...(scope && inside ? { scope, rel } : {}) };
+    });
+    return { ok: true, ...(cwdScope ? { cwdScope } : {}), items };
+  }
+
+  /** 远端 cwd 所在的项目；未连接、求不出时 undefined（error 写明原因）。 */
+  private async cwdScope(): Promise<{ scope?: Scope; error?: string; conn?: Connected }> {
+    const conn = this.connected();
+    if (!conn) return {};
+    const r = await this.locate(conn.host, conn.cwd, []);
+    if (!r.ok) return { error: r.error, conn };
+    return { ...(r.cwdScope ? { scope: r.cwdScope } : {}), conn };
+  }
+
+  /** 连上远端（或 cd 到别的目录）：当前远端项目的会话开始规则与过期提醒，只做一次。 */
+  private async onRemoteConnected(): Promise<void> {
+    if (this.disposed || this.isChild) return;
+    const conn = this.connected();
+    if (!conn || !this.hostHasRecords(conn.host)) return this.updateStatus();
+    const { scope } = await this.cwdScope();
+    this.updateStatus();
+    if (!scope || scope.started || scope.active.size === 0) return;
+    scope.started = true;
+    await this.reportStaleness(scope);
+    const parts = await this.runContextRules(scope, "session_start");
+    if (parts.length === 0) return;
+    if (this.host.isIdle()) this.pendingContext.push(...parts);
+    else this.host.sendToAgent(clipAll(parts), { wake: false });
+  }
+
   // ── tool_call：执行之前，可拦下 ───────────────────────────────────────────
 
-  async toolCall(toolName: string, input: Record<string, unknown>, cwd: string): Promise<BlockDecision> {
-    if (!this.project || (this.active.size === 0 && !this.hasRecords())) return undefined;
+  async toolCall(toolName: string, input: Record<string, unknown>, cwd: string, callId?: string): Promise<BlockDecision> {
+    // 探测还没结束：提供者存在时几个微任务内就有回应；没有提供者时不多等（最多 50 毫秒）
+    if (this.probing && (EDIT_TOOLS.has(toolName) || SHELL_TOOLS.has(toolName))) {
+      await Promise.race([this.probing, new Promise((r) => setTimeout(r, 50).unref())]);
+    }
+    const conn = this.connected();
+    if (conn && (EDIT_TOOLS.has(toolName) || SHELL_TOOLS.has(toolName))) {
+      if (callId) this.remoteCalls.add(callId);
+      if (!this.hostHasRecords(conn.host)) return undefined;
+      if (EDIT_TOOLS.has(toolName) && typeof input.path === "string") return this.guardRemoteEdit(conn, input.path);
+      if (SHELL_TOOLS.has(toolName) && typeof input.command === "string") return this.guardRemoteCommand(conn, input.command);
+      return undefined;
+    }
+    const local = this.local;
+    if (!local || (this.active.size === 0 && !this.hasRecords(local))) return undefined;
     if (EDIT_TOOLS.has(toolName) && typeof input.path === "string") return this.guardEdit(input.path, cwd);
-    if (SHELL_TOOLS.has(toolName) && typeof input.command === "string") return this.guardCommand(input.command, cwd);
+    if (SHELL_TOOLS.has(toolName) && typeof input.command === "string") return this.guardCommand(local, input.command, cwd);
     return undefined;
   }
 
   private async guardEdit(path: string, cwd: string): Promise<BlockDecision> {
-    const project = this.project as Project;
+    const scope = this.local as Scope;
     const abs = realPath(path, cwd);
     if (isInside(abs, this.store.root)) {
       return { block: true, reason: `${tag} ${path} 是 pi-check 的注册记录或规则快照，只能由用户通过 /check 修改。` };
     }
-    for (const record of Object.values(this.store.repo(project.repoKey))) {
+    for (const record of Object.values(this.store.repo(scope.project.repoKey))) {
       if (isInside(abs, record.source)) {
         return {
           block: true,
@@ -219,87 +431,119 @@ export class Engine {
         };
       }
     }
-    const rel = projectRelative(abs, project.root);
+    const rel = projectRelative(abs, scope.project.root);
     if (rel === undefined) return undefined;
-    for (const a of this.active.values()) {
+    return this.guardRel(scope, rel, (a) => isInside(abs, projectCopyDir(scope.project, a.ruleSet.name)));
+  }
+
+  /** 远端编辑：按 state.cwd 解析，求远端项目，匹配它的保护与 tool_call 规则。 */
+  private async guardRemoteEdit(conn: Connected, path: string): Promise<BlockDecision> {
+    const site = this.site(conn.host);
+    const abs = site.realPath(path, conn.cwd);
+    const loc = await this.locate(conn.host, conn.cwd, [abs]);
+    if (!loc.ok) return this.cannotCheck(`编辑远端 ${conn.host} 上的 ${path}`, `求不出远端项目（${loc.error}）`);
+    const item = loc.items[0] as (typeof loc.items)[number];
+    if (site.home && insidePosix(item.real, `${site.home}/${posix.dirname(REMOTE_CACHE)}`)) {
+      return { block: true, reason: `${tag} ${path} 是 pi-check 在远端的规则快照，agent 不能修改。` };
+    }
+    const { scope, rel } = item;
+    if (!scope || rel === undefined || (scope.active.size === 0 && !this.hasRecords(scope))) return undefined;
+    return this.guardRel(scope, rel, (a) => a.record.copyToProject && insidePosix(item.real, posix.join(scope.project.root, "checks", a.ruleSet.name)));
+  }
+
+  /** 前提条件无法检查（远端不可用等）：与规则程序出错相同，问用户是否放行，无法询问时拦下。 */
+  private async cannotCheck(what: string, why: string): Promise<BlockDecision> {
+    const msg = `${what}之前，pi-check 的保护与操作前规则没能执行：${why}`;
+    if (!this.host.hasUI()) return { block: true, reason: `${tag} ${msg}。无法询问用户，已拦下。这不是你的代码的问题，请告诉用户。` };
+    const choice = await this.host.select(`${msg}\n是否放行这次操作？`, ["放行", "拦下"]);
+    if (choice === "放行") return undefined;
+    return { block: true, reason: `${tag} ${msg}。用户选择拦下。这不是你的代码的问题。` };
+  }
+
+  private async guardRel(scope: Scope, rel: string, inCopy: (a: Active) => boolean): Promise<BlockDecision> {
+    const shown = scope.project.host ? `${rel}（远端 ${scope.project.host}）` : rel;
+    for (const a of scope.active.values()) {
       if (matchesAny(rel, a.ruleSet.protect.deny)) {
-        return { block: true, reason: `${tag} ${rel} 受规则集 ${a.ruleSet.name} 保护（protect.deny），agent 不能编辑。` };
+        return { block: true, reason: `${tag} ${shown} 受规则集 ${a.ruleSet.name} 保护（protect.deny），agent 不能编辑。` };
       }
     }
-    for (const a of this.active.values()) {
-      const copy = a.record.copyToProject && isInside(abs, projectCopyDir(project, a.ruleSet.name));
+    for (const a of scope.active.values()) {
+      const copy = a.record.copyToProject && inCopy(a);
       const ask = matchesAny(rel, a.ruleSet.protect.ask);
       if (!copy && !ask) continue;
       const why = copy ? `规则集 ${a.ruleSet.name} 在项目中的规则副本` : `规则集 ${a.ruleSet.name} 要求编辑前先问用户`;
-      const decision = await this.askUser(rel, why);
+      const decision = await this.askUser(scope, rel, why);
       if (decision) return decision;
     }
-    return this.runToolCallRules((rule) => rule.when.event === "tool_call" && !!rule.when.edit && matchesAny(rel, rule.when.edit), {
-      files: [rel],
-    });
+    return this.runToolCallRules(
+      [...this.rules(scope, "tool_call")].filter((f) => f.rule.when.event === "tool_call" && !!f.rule.when.edit && matchesAny(rel, f.rule.when.edit)).map((f) => ({ f, extra: { files: [rel] } })),
+    );
   }
 
-  private async askUser(rel: string, why: string): Promise<BlockDecision> {
-    if (this.askAllowed.has(rel)) return undefined;
+  private async askUser(scope: Scope, rel: string, why: string): Promise<BlockDecision> {
+    const key = `${scope.project.worktreeKey}\0${rel}`;
+    const shown = scope.project.host ? `${rel}（远端 ${scope.project.host}）` : rel;
+    if (this.askAllowed.has(key)) return undefined;
     if (!this.host.hasUI()) {
-      return { block: true, reason: `${tag} 编辑 ${rel} 需要用户同意（${why}），当前无法询问用户，已拦下。` };
+      return { block: true, reason: `${tag} 编辑 ${shown} 需要用户同意（${why}），当前无法询问用户，已拦下。` };
     }
-    const choice = await this.host.select(`agent 要编辑 ${rel}\n${why}。是否允许？`, ["允许", "拒绝"]);
+    const choice = await this.host.select(`agent 要编辑 ${shown}\n${why}。是否允许？`, ["允许", "拒绝"]);
     if (choice === "允许") {
-      this.askAllowed.add(rel);
+      this.askAllowed.add(key);
       return undefined;
     }
-    return { block: true, reason: `${tag} 用户没有同意编辑 ${rel}（${why}）。` };
+    return { block: true, reason: `${tag} 用户没有同意编辑 ${shown}（${why}）。` };
   }
 
-  private async guardCommand(command: string, cwd: string): Promise<BlockDecision> {
-    const userOnly = this.userOnlyCommand(command, cwd);
+  private async guardRemoteCommand(conn: Connected, command: string): Promise<BlockDecision> {
+    const { scope, error } = await this.cwdScope();
+    if (error) return this.cannotCheck(`在远端 ${conn.host} 运行命令`, `求不出远端项目（${error}）`);
+    if (!scope || (scope.active.size === 0 && !this.hasRecords(scope))) return undefined;
+    return this.guardCommand(scope, command, conn.cwd);
+  }
+
+  private async guardCommand(scope: Scope, command: string, cwd: string): Promise<BlockDecision> {
+    const userOnly = this.userOnlyCommand(command, cwd, scope);
     if (userOnly) {
       return {
         block: true,
         reason: `${tag} 这条命令只能由用户运行：/check ${userOnly.name} ${userOnly.id} [参数]。需要时请用户运行，并说明理由。`,
       };
     }
-    const reasons: string[] = [];
-    for (const f of this.rules("tool_call")) {
+    const runs: { f: Found; extra: Partial<Vars> }[] = [];
+    for (const f of this.rules(scope, "tool_call")) {
       const when = f.rule.when;
       if (when.event !== "tool_call" || !when.command) continue;
-      for (const segment of matchCommands(command, when.command, when.unless)) {
-        const decision = await this.runToolCallRules((r) => r === f.rule, { command: segment });
-        if (decision) reasons.push(decision.reason);
-      }
+      for (const segment of matchCommands(command, when.command, when.unless)) runs.push({ f, extra: { command: segment } });
     }
-    return reasons.length ? { block: true, reason: reasons.join("\n") } : undefined;
+    return this.runToolCallRules(runs);
   }
 
   /** agent 直接运行只由用户执行的命令（manual + script）时，返回对应的规则。 */
-  userOnlyCommand(command: string, cwd: string): { name: string; id: string } | undefined {
-    if (!this.project) return undefined;
+  userOnlyCommand(command: string, cwd: string, scope: Scope | undefined = this.local): { name: string; id: string } | undefined {
+    if (!scope) return undefined;
+    const site = scope.site;
     const commands = splitCommandWords(command).map(programWords).filter((w) => w.length > 0);
     // 跟踪同一段命令中的 cd，让 `cd checks/x && python rules/decide.py` 也能认出来
     const cwds: string[] = [];
     let dir = cwd;
     for (const words of commands) {
       cwds.push(dir);
-      if (words[0] === "cd" && words[1] && !words[1].includes("$(…)")) dir = realPath(words[1], dir);
+      if (words[0] === "cd" && words[1] && !words[1].includes("$(…)")) dir = site.realPath(words[1], dir);
     }
-    for (const f of this.rules("manual")) {
+    for (const f of this.rules(scope, "manual")) {
       if (f.rule.do.type !== "script") continue;
       const run = f.rule.do.run;
       const scriptArg = run.find((a) => a.startsWith("{here}/"));
       if (scriptArg) {
         const rel = scriptArg.slice("{here}/".length);
-        const targets = new Set(
-          [join(f.active.snapshot, rel), join(f.active.record.source, rel), join(projectCopyDir(this.project, f.active.ruleSet.name), rel)].map(
-            (p) => realPath(p, "/"),
-          ),
-        );
+        const targets = new Set(site.ruleDirs(f.active, scope.project).map((d) => site.realPath(join(d, rel), "/")));
         for (const [k, words] of commands.entries()) {
           const at = cwds[k] ?? cwd;
-          if (words.some((w) => !w.includes("$(…)") && targets.has(realPath(w, at)))) return { name: f.active.ruleSet.name, id: f.rule.id };
+          if (words.some((w) => !w.includes("$(…)") && targets.has(site.realPath(w, at)))) return { name: f.active.ruleSet.name, id: f.rule.id };
         }
       } else {
-        const argv = substitute(run, this.vars(f.active));
+        const argv = substitute(run, this.vars(f));
         for (const words of commands) {
           for (let i = 0; i + argv.length <= words.length; i++) {
             if (argv.every((a, j) => words[i + j] === a)) return { name: f.active.ruleSet.name, id: f.rule.id };
@@ -310,14 +554,17 @@ export class Engine {
     return undefined;
   }
 
-  private async runToolCallRules(pick: (r: Rule) => boolean, extra: Partial<Vars>): Promise<BlockDecision> {
+  /** 运行 tool_call 规则：同一位置的规则合并成一次运行（远端一次 exec）。 */
+  private async runToolCallRules(runs: { f: Found; extra: Partial<Vars> }[]): Promise<BlockDecision> {
+    const scripts = runs.filter((r) => r.f.rule.do.type === "script");
+    if (scripts.length === 0) return undefined;
+    const results = await this.runScriptRules(scripts.map((r) => ({ ...r, initiator: "hook" as const })));
     const reasons: string[] = [];
-    for (const f of this.rules("tool_call")) {
-      if (!pick(f.rule) || f.rule.do.type !== "script") continue;
-      const res = await this.runScriptRule(f, extra, "hook");
+    for (const [i, { f }] of scripts.entries()) {
+      const res = results[i] as RunResult;
       if (res.verdict === "fail") reasons.push(`${tag} 规则 ${f.key} 拦下了这次操作：\n${clip(res.output, PER_RULE_LIMIT)}`);
       if (res.verdict === "error") {
-        const msg = `规则 ${f.key} 自己出错：${clip(res.output, 500)}`;
+        const msg = `规则 ${f.key} ${res.notRun ? "没能运行" : "自己出错"}：${clip(res.output, 500)}`;
         if (!this.host.hasUI()) {
           reasons.push(`${tag} ${msg}。无法询问用户，已拦下。这不是你的代码的问题，请告诉用户。`);
           continue;
@@ -331,72 +578,139 @@ export class Engine {
 
   // ── tool_result：编辑之后，每轮合并一次 ─────────────────────────────────────
 
-  toolResult(toolName: string, input: Record<string, unknown>, isError: boolean, cwd: string): void {
-    if (!this.project || isError || !EDIT_TOOLS.has(toolName) || typeof input.path !== "string") return;
-    const rel = projectRelative(realPath(input.path, cwd), this.project.root);
-    if (rel !== undefined) this.turnEdits.add(rel);
+  toolResult(toolName: string, input: Record<string, unknown>, isError: boolean, cwd: string, details?: unknown, callId?: string): void {
+    const sshHost = (details as { sshHost?: unknown } | undefined)?.sshHost;
+    if (typeof sshHost === "string" && sshHost) return this.remoteToolResult(sshHost, toolName, input, isError, callId);
+    if (!this.local || isError || !EDIT_TOOLS.has(toolName) || typeof input.path !== "string") return;
+    const rel = projectRelative(realPath(input.path, cwd), this.local.project.root);
+    if (rel !== undefined) this.addTurnEdit(this.local, rel);
+  }
+
+  private addTurnEdit(scope: Scope, rel: string): void {
+    let set = this.turnEdits.get(scope);
+    if (!set) this.turnEdits.set(scope, (set = new Set()));
+    set.add(rel);
+  }
+
+  /** 远端执行的工具结果（带 details.sshHost）。远端编辑到 turn_end 再批量求项目并运行规则。 */
+  private remoteToolResult(sshHost: string, toolName: string, input: Record<string, unknown>, isError: boolean, callId?: string): void {
+    for (const scope of this.remoteScopes.values()) if (scope.project.host === sshHost) scope.dirty = true;
+    const precheck = !!callId && this.remoteCalls.delete(callId);
+    if (isError || !EDIT_TOOLS.has(toolName) || typeof input.path !== "string") return;
+    // 这台主机上没有注册任何规则集：与本机未注册时相同，什么都不做
+    if (!this.hostHasRecords(sshHost)) return;
+    const conn = this.connected();
+    this.remoteEdits.push({ host: sshHost, path: input.path, ...(conn?.host === sshHost ? { cwd: conn.cwd } : {}), precheck });
   }
 
   /** 一轮结束：把这一轮改过的文件一次传给 tool_result 规则。返回给 agent 的问题。 */
   async turnEnd(): Promise<string | undefined> {
-    const files = [...this.turnEdits];
-    this.turnEdits.clear();
-    if (files.length === 0) return undefined;
-    return this.runEditRules(files, "hook");
+    const edits = this.turnEdits;
+    this.turnEdits = new Map();
+    const remote = this.remoteEdits;
+    this.remoteEdits = [];
+    const notices = this.turnNotices;
+    this.turnNotices = [];
+    if (remote.length > 0) await this.collectRemoteEdits(remote, edits, notices);
+    const parts: string[] = [];
+    for (const [scope, files] of edits) {
+      const msg = await this.runEditRules(scope, [...files], "hook");
+      if (msg) parts.push(msg.replace(`${tag} `, ""));
+    }
+    parts.push(...notices);
+    return parts.length ? `${tag} ${clipAll(parts)}` : undefined;
   }
 
-  /** 对一批文件运行 tool_result 规则。前台规则的问题合并返回；后台规则完成后再送达。 */
-  private async runEditRules(files: string[], initiator: Initiator): Promise<string | undefined> {
+  /**
+   * 按主机批量求远端编辑所在的项目，归入各自的作用域。拿不到远端状态或求不出项目时，
+   * 明确告诉 agent 这些编辑没有经过检查（不能当作合格）。
+   */
+  private async collectRemoteEdits(remote: typeof this.remoteEdits, edits: Map<Scope, Set<string>>, notices: string[]): Promise<void> {
+    if (remote.some((e) => !e.cwd) && this.host.remote && !this.connected()) await this.host.remote.probe().catch(() => undefined);
+    const byHost = new Map<string, typeof remote>();
+    for (const e of remote) byHost.set(e.host, [...(byHost.get(e.host) ?? []), e]);
+    for (const [host, list] of byHost) {
+      const conn = this.connected();
+      const names = list.map((e) => e.path).join("、");
+      if (!conn || conn.host !== host) {
+        const why = !this.host.remote?.available
+          ? "没有远端提供者回应（pi-check 不知道远端的状态，无法在远端运行规则）"
+          : conn
+            ? `当前连接的是 ${conn.host}，不是 ${host}`
+            : "远端此刻没有连接（连接中、重连中或已断开）";
+        notices.push(`远端 ${host} 上编辑的 ${names} 没有经过 pi-check 规则检查：${why}。这不是你的代码的问题；请告诉用户，需要时连上后重新检查。`);
+        continue;
+      }
+      const site = this.site(host);
+      const abs = list.map((e) => site.realPath(e.path, e.cwd ?? conn.cwd));
+      const loc = await this.locate(host, conn.cwd, abs);
+      if (!loc.ok) {
+        notices.push(`远端 ${host} 上编辑的 ${names} 没有经过 pi-check 规则检查：求不出远端项目（${loc.error}）。这不是你的代码的问题，请告诉用户。`);
+        continue;
+      }
+      for (const [i, item] of loc.items.entries()) {
+        if (!item.scope || item.rel === undefined) continue;
+        const set = edits.get(item.scope) ?? new Set<string>();
+        edits.set(item.scope, set);
+        set.add(item.rel);
+        if (!(list[i] as (typeof list)[number]).precheck && this.hasGuards(item.scope, item.rel)) {
+          notices.push(`远端 ${host} 上的 ${item.rel} 在编辑之前没有按远端检查（当时 pi-check 不知道已连上远端），保护与操作前规则没有执行。请告诉用户核对这次编辑。`);
+        }
+      }
+    }
+  }
+
+  /** 这个文件有没有保护或 tool_call edit 规则 */
+  private hasGuards(scope: Scope, rel: string): boolean {
+    for (const a of scope.active.values()) {
+      if (matchesAny(rel, a.ruleSet.protect.deny) || matchesAny(rel, a.ruleSet.protect.ask)) return true;
+      if (a.ruleSet.rules.some((r) => r.when.event === "tool_call" && !!r.when.edit && matchesAny(rel, r.when.edit))) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 对一批文件运行 tool_result 规则。前台规则合并运行（远端一次 exec），问题合并返回；后台规则完成后再送达。
+   * known：已经求出的文件指纹，用来记为已检查，省一次求指纹。
+   */
+  private async runEditRules(scope: Scope, files: string[], initiator: Initiator, known?: Record<string, string>): Promise<string | undefined> {
     const problems: string[] = [];
-    for (const f of this.rules("tool_result")) {
+    const fg: { f: Found; extra: Partial<Vars>; initiator: Initiator }[] = [];
+    for (const f of this.rules(scope, "tool_result")) {
       const when = f.rule.when;
       if (when.event !== "tool_result" || f.rule.do.type !== "script") continue;
       const matched = files.filter((p) => matchesAny(p, when.edit));
       if (matched.length === 0) continue;
       if (f.rule.do.background) {
-        this.startBackgroundScript(f, { files: matched }, initiator, () => this.fingerprint(matched));
+        this.startBackgroundScript(f, { files: matched }, initiator, () => this.fingerprint(scope, matched));
         continue;
       }
-      const res = await this.runScriptRule(f, { files: matched }, initiator);
-      if (res.verdict === "fail") problems.push(`规则 ${f.key} 发现问题：\n${res.output}`);
-      if (res.verdict === "error") this.reportRuleError(f.key, res);
+      fg.push({ f, extra: { files: matched }, initiator });
     }
-    this.markSeen(files);
+    const hashing = known ? Promise.resolve(known) : scope.site.hashFiles(scope.project, files).catch(() => undefined);
+    const [results, hashes] = await Promise.all([this.runScriptRules(fg), hashing]);
+    for (const [i, { f }] of fg.entries()) {
+      const res = results[i] as RunResult;
+      if (res.verdict === "fail") problems.push(`规则 ${f.key} 发现问题：\n${res.output}`);
+      if (res.verdict === "error") {
+        this.reportRuleError(f.key, res);
+        if (res.notRun) problems.push(`规则 ${f.key} 没有执行（${res.notRun}），${files.length > 1 ? "这些文件" : "这个文件"}没有经过检查。这不是你的代码的问题，请告诉用户。`);
+      }
+    }
+    if (hashes) for (const rel of files) if (hashes[rel] !== undefined) scope.seen.set(rel, hashes[rel] as string);
     return problems.length ? `${tag} ${clipAll(problems)}` : undefined;
   }
 
   // ── agent_settled：准备停下时，可续跑 ───────────────────────────────────────
 
   async beforeSettle(): Promise<SettleOutcome> {
-    if (this.isChild || !this.project || this.active.size === 0) return { continue: false };
+    if (this.isChild) return { continue: false };
+    const scopes = [this.local, ...this.remoteScopes.values()].filter((s): s is Scope => !!s && s.active.size > 0);
+    if (scopes.length === 0) return { continue: false };
     this.inBeforeSettle = true;
     try {
       const problems: string[] = [];
-      // 用脚本生成的文件不经过编辑工具：找出内容变了、还没检查过的文件，合并补查一次 edit 规则
-      const unseen = this.unseenFiles();
-      if (unseen.length > 0) {
-        const msg = await this.runEditRules(unseen, "hook");
-        if (msg) problems.push(msg.replace(`${tag} `, ""));
-      }
-      for (const f of this.rules("agent_settled")) {
-        const when = f.rule.when;
-        if (when.event !== "agent_settled") continue;
-        const scope = when.changed ? this.changedSincePass(f.key, when.changed) : undefined;
-        if (scope && scope.changed.length === 0) continue;
-        const extra = scope ? { files: scope.changed } : {};
-        if (f.rule.do.type === "agent") {
-          this.startReview(f, "hook");
-          continue;
-        }
-        if (f.rule.do.background) {
-          this.startBackgroundScript(f, extra, "hook", () => (when.changed ? this.fingerprintGlobs(when.changed) : ""), scope?.current);
-          continue;
-        }
-        const res = await this.runScriptRule(f, extra, "hook");
-        if (res.verdict === "pass" && scope) this.savePass(f.key, scope.current);
-        if (res.verdict === "fail") problems.push(`规则 ${f.key} 不合格：\n${res.output}`);
-        if (res.verdict === "error") this.reportRuleError(f.key, res);
-      }
+      for (const scope of scopes) await this.settleScope(scope, problems);
       // pi -p 跑完就退出，所以停下之前等后台任务结束；结果以 steer 送达，必要时继续
       if (this.host.mode() === "print" || this.host.mode() === "json") await this.tasks.whenIdle();
 
@@ -413,6 +727,62 @@ export class Engine {
     }
   }
 
+  private async settleScope(scope: Scope, problems: string[]): Promise<void> {
+    if (scope.project.host) {
+      if (!scope.dirty) return;
+      const conn = this.connected();
+      if (!conn || conn.host !== scope.project.host) {
+        this.tellUser("远端项目停下时的检查没有执行", `${where(scope)}\n远端此刻没有连接。连上后，下次停下时再检查。`, "warning");
+        return;
+      }
+      scope.dirty = false;
+    }
+    const editGlobs = this.editGlobs(scope);
+    const settled = [...this.rules(scope, "agent_settled")];
+    const changedGlobs = settled.flatMap((f) => (f.rule.when.event === "agent_settled" ? (f.rule.when.changed ?? []) : []));
+    let all: Record<string, string>;
+    try {
+      all = await scope.site.hashGlobs(scope.project, [...new Set([...editGlobs, ...changedGlobs])]);
+    } catch (error) {
+      if (scope.project.host) scope.dirty = true;
+      const why = error instanceof RemoteError ? error.message : String(error);
+      this.tellUser("远端项目停下时的检查没有执行", `${where(scope)}\n${why}`, "warning");
+      this.host.sendToAgent(`${tag} ${where(scope)} 停下时的检查没有执行：${why}。这不是你的代码的问题。`, { wake: false });
+      return;
+    }
+    await scope.baseline;
+    // 用脚本生成的文件不经过编辑工具：找出内容变了、还没检查过的文件，合并补查一次 edit 规则
+    const unseen = Object.keys(all).filter((rel) => matchesAny(rel, editGlobs) && all[rel] !== "-" && scope.seen.get(rel) !== all[rel]);
+    if (unseen.length > 0) {
+      const msg = await this.runEditRules(scope, unseen, "hook", all);
+      if (msg) problems.push(msg.replace(`${tag} `, ""));
+    }
+    const fg: { f: Found; extra: Partial<Vars>; current?: Record<string, string> }[] = [];
+    for (const f of settled) {
+      const when = f.rule.when;
+      if (when.event !== "agent_settled") continue;
+      const changed = when.changed ? this.changedSincePass(scope, f.key, when.changed, all) : undefined;
+      if (changed && changed.changed.length === 0) continue;
+      const extra = changed ? { files: changed.changed } : {};
+      if (f.rule.do.type === "agent") {
+        if (!scope.project.host) this.startReview(f, "hook");
+        continue;
+      }
+      if (f.rule.do.background) {
+        this.startBackgroundScript(f, extra, "hook", () => (when.changed ? this.fingerprintGlobs(scope, when.changed) : Promise.resolve("")), changed?.current);
+        continue;
+      }
+      fg.push({ f, extra, ...(changed ? { current: changed.current } : {}) });
+    }
+    const results = await this.runScriptRules(fg.map((r) => ({ ...r, initiator: "hook" as const })));
+    for (const [i, { f, current }] of fg.entries()) {
+      const res = results[i] as RunResult;
+      if (res.verdict === "pass" && current) this.savePass(scope, f.key, current);
+      if (res.verdict === "fail") problems.push(`规则 ${f.key} 不合格：\n${res.output}`);
+      if (res.verdict === "error") this.reportRuleError(f.key, res);
+    }
+  }
+
   private settledResult(outcome: SettleOutcome): SettleOutcome {
     this.host.emit("pi-check:settled", {
       continue: outcome.continue,
@@ -423,25 +793,33 @@ export class Engine {
 
   /** agent 已停下（包括中断）。中断时 pi 不触发 agent_before_settle，这里补发通知。 */
   settled(aborted: boolean): void {
-    if (aborted && !this.isChild && this.active.size > 0) this.settledResult({ continue: false });
+    if (aborted && !this.isChild && this.anyActive()) this.settledResult({ continue: false });
+  }
+
+  private anyActive(): boolean {
+    return this.active.size > 0 || [...this.remoteScopes.values()].some((s) => s.active.size > 0);
   }
 
   // ── session_compact ─────────────────────────────────────────────────────────
 
   async compacted(): Promise<void> {
     if (this.isChild) return;
-    const parts = await this.runContextRules("session_compact");
+    const parts: string[] = [];
+    if (this.local) parts.push(...(await this.runContextRules(this.local, "session_compact")));
+    const { scope } = await this.cwdScope();
+    if (scope) parts.push(...(await this.runContextRules(scope, "session_compact")));
     if (parts.length === 0) return;
     if (this.host.isIdle()) this.pendingContext.push(...parts);
     else this.host.sendToAgent(clipAll(parts), { wake: false });
   }
 
   /** 运行 session_start / session_compact 规则：不判断，输出放进上下文。出错只告诉用户。 */
-  private async runContextRules(event: "session_start" | "session_compact"): Promise<string[]> {
+  private async runContextRules(scope: Scope, event: "session_start" | "session_compact"): Promise<string[]> {
+    const fs = [...this.rules(scope, event)].filter((f) => f.rule.do.type === "script");
+    const results = await this.runScriptRules(fs.map((f) => ({ f, extra: {}, initiator: "hook" as const })));
     const parts: string[] = [];
-    for (const f of this.rules(event)) {
-      if (f.rule.do.type !== "script") continue;
-      const res = await this.runScriptRule(f, {}, "hook");
+    for (const [i, f] of fs.entries()) {
+      const res = results[i] as RunResult;
       if (res.verdict === "error") this.reportRuleError(f.key, res);
       else if (res.output.trim()) parts.push(`${tag} ${f.key}：\n${res.output.trim()}`);
     }
@@ -458,20 +836,21 @@ export class Engine {
     f: Found,
     extra: Partial<Vars>,
     initiator: Initiator,
-    fingerprint: () => string,
+    fingerprint: () => Promise<string>,
     passFiles?: Record<string, string>,
     extraArgs?: string[],
   ): void {
     this.tasks.start(f.key, "script", initiator, async (signal) => {
-      const before = fingerprint();
+      const before = await fingerprint().catch(() => "?");
       const res = await this.runScriptRule(f, extra, initiator, signal, extraArgs);
       if (this.disposed || signal.aborted) return;
-      if (before !== fingerprint()) {
+      const after = await fingerprint().catch(() => "?");
+      if (before !== after && before !== "?") {
         this.record(f, initiator, "skipped", "运行期间内容改过，结果作废，自动重跑");
         this.startBackgroundScript(f, extra, initiator, fingerprint, undefined, extraArgs);
         return;
       }
-      if (res.verdict === "pass" && passFiles) this.savePass(f.key, passFiles);
+      if (res.verdict === "pass" && passFiles) this.savePass(f.scope, f.key, passFiles);
       this.deliverScript(f, initiator, res);
     });
   }
@@ -515,11 +894,11 @@ export class Engine {
     this.tellUser("后台检查的结果（已达唤醒上限，未唤醒 agent）", text.replace(`${tag} `, ""), "warning");
   }
 
-  /** 启动一次独立审查。返回给发起者的状态。 */
+  /** 启动一次独立审查（只在本机项目）。返回给发起者的状态。 */
   startReview(f: Found, initiator: Initiator): "started" | "running" {
-    if (!this.project) return "running";
-    if (this.tasks.isRunning(f.key) || this.store.reviewLockHolder(this.project.worktreeKey)) return "running";
-    const project = this.project;
+    const project = f.scope.project;
+    if (project.host) return "running";
+    if (this.tasks.isRunning(f.key) || this.store.reviewLockHolder(project.worktreeKey)) return "running";
     const info = this.tasks.start(f.key, "review", initiator, async (signal, task) => {
       const owner = `${f.key}#${task.id}`;
       if (!this.store.acquireReviewLock(project.worktreeKey, owner)) {
@@ -530,7 +909,7 @@ export class Engine {
         const start = Date.now();
         const res = await runReview({
           action: f.rule.do as AgentDo,
-          vars: this.vars(f.active),
+          vars: this.vars(f),
           signal,
           reviewer: this.reviewer,
           label: f.key,
@@ -561,18 +940,26 @@ export class Engine {
 
   async agentRunReview(name: string, id: string, signal?: AbortSignal): Promise<string> {
     if (this.isChild) return "子 agent 不能发起审查，由主 agent 发起。";
-    const f = this.find(name, id);
+    const conn = this.connected();
+    if (conn) {
+      const { scope, error } = await this.cwdScope();
+      if (scope?.active.has(name) || (error && this.hostHasRecords(conn.host))) {
+        return `远端项目暂不支持独立审查：审查者在本地运行，读不到远端 ${conn.host} 上的文件。${error ? `（${error}）` : ""}请告诉用户。`;
+      }
+    }
+    const f = this.find(this.local, name, id);
     if (typeof f === "string") return f;
     if (f.rule.do.type !== "agent" || f.rule.when.event !== "manual") {
       return `规则 ${f.key} 不是可由 agent 发起的审查（需要 event = "manual" 且 type = "agent"）。`;
     }
-    if (this.tasks.isRunning(f.key) || (this.project && this.store.reviewLockHolder(this.project.worktreeKey))) {
+    const project = f.scope.project;
+    if (this.tasks.isRunning(f.key) || this.store.reviewLockHolder(project.worktreeKey)) {
       return "正在审查：本 worktree 已有一个审查在运行，完成后会通知你，不要反复查询。";
     }
     if (this.agentReviews >= MAX_AGENT_REVIEWS) {
       return `已达上限：用户这次输入后你已发起 ${MAX_AGENT_REVIEWS} 次审查。请把情况告诉用户，由用户决定。`;
     }
-    const check = await checkStillValid(f.rule.do, this.vars(f.active), signal ?? new AbortController().signal);
+    const check = await checkStillValid(f.rule.do, this.vars(f), signal ?? new AbortController().signal);
     if (check.error) {
       this.reportRuleError(f.key, { verdict: "error", output: check.error, code: null, timedOut: false, durationMs: 0 });
       return `没有开始：规则 ${f.key} 的 prompt 命令出错，已告诉用户。这不是你的代码的问题。`;
@@ -597,38 +984,40 @@ export class Engine {
     return this.manualCommand(first, second, rest);
   }
 
-  private showOverview(only?: string): void {
-    if (!this.project) return this.host.notify("pi-check：还没有项目", "warning");
-    const records = Object.values(this.store.repo(this.project.repoKey)).filter((r) => !only || r.name === only);
+  /** 用户命令作用的项目：连上远端且远端项目注册了这个名字（或不指定名字）时是远端项目，否则本机。 */
+  private async commandScope(name?: string): Promise<Scope | undefined> {
+    const { scope } = await this.cwdScope();
+    if (scope && (!name || this.store.repo(scope.project.repoKey)[name])) return scope;
+    return this.local;
+  }
+
+  private async showOverview(only?: string): Promise<void> {
+    if (!this.local) return this.host.notify("pi-check：还没有项目", "warning");
     const lines: string[] = [];
-    if (records.length === 0) lines.push(only ? `没有名为 ${only} 的规则集。` : "本项目没有注册规则，pi-check 不起作用。");
-    for (const record of records) {
-      const a = this.active.get(record.name);
-      const src = sourceState(record);
-      const status = !record.confirmed
-        ? "等待确认"
-        : src.kind === "same"
-          ? "已生效"
-          : src.kind === "missing"
-            ? "已生效（skill 中的规则文件夹不见了）"
-            : `已生效，skill 有改动等待确认（${src.files.length} 个文件）`;
-      lines.push(`■ ${record.name}：${status}`, `  来源：${record.source}`);
-      if (a) {
-        for (const r of a.ruleSet.rules) lines.push(`  - ${r.id}：${r.when.event} → ${r.do.type}${r.do.type === "script" && r.do.background ? "（后台）" : ""}`);
-        const p = a.ruleSet.protect;
-        if (p.deny.length) lines.push(`  不能编辑：${p.deny.join("、")}`);
-        if (p.ask.length) lines.push(`  编辑前先问：${p.ask.join("、")}`);
-        const copy = copyState(this.project, record, this.store);
-        if (copy.kind === "differs" || copy.kind === "missing") lines.push(`  项目副本 checks/${record.name}/ 与已确认的规则不同`);
+    const { scope: remote, error, conn } = await this.cwdScope();
+    const scopes: Scope[] = [];
+    if (remote) scopes.push(remote);
+    for (const s of this.remoteScopes.values()) if (s !== remote && this.hasRecords(s)) scopes.push(s);
+    scopes.push(this.local);
+    if (conn && error) lines.push(`远端 ${conn.host} 已连接，但求不出远端项目：${error}`);
+    for (const scope of scopes) {
+      const records = Object.values(this.store.repo(scope.project.repoKey)).filter((r) => !only || r.name === only);
+      if (scopes.length > 1 || scope.project.host) lines.push(`【${scope.project.host ? "远端" : "本机"}】${where(scope)}`);
+      if (records.length === 0) {
+        lines.push(only ? `没有名为 ${only} 的规则集。` : "本项目没有注册规则，pi-check 不起作用。");
+        continue;
       }
+      for (const record of records) await this.describeRecord(scope, record, lines);
     }
     const tasks = this.tasks.list();
     if ([...this.active.values()].some((a) => a.ruleSet.rules.some((r) => r.do.type === "agent"))) {
       lines.push("", `审查者：${this.reviewer.describe()}`);
     }
+    const stats = [...this.sites.values()].filter((s) => s.stats.calls > 0);
+    if (stats.length) lines.push("", `远端往返：${stats.map((s) => `${s.host} ${s.stats.calls} 次 exec，上传快照 ${s.stats.uploads} 次`).join("；")}`);
     if (tasks.length) {
       lines.push("", "后台任务：");
-      for (const t of tasks) lines.push(`  #${t.id} ${t.key}（${t.kind === "review" ? "审查" : "规则程序"}，${elapsed(t.startedAt)}）  停止：/check stop ${t.key.replace("/", " ")}`);
+      for (const t of tasks) lines.push(`  #${t.id} ${t.key}（${t.kind === "review" ? "审查" : "规则程序"}，${elapsed(t.startedAt)}）  停止：/check stop ${t.key.replace(/@.*$/, "").replace("/", " ")}`);
     }
     const recent = this.recent.filter((r) => !only || r.key.startsWith(`${only}/`)).slice(-10);
     if (recent.length) {
@@ -638,108 +1027,157 @@ export class Engine {
     this.host.appendUserEntry({ title: "pi-check", body: lines.join("\n"), level: "info" });
   }
 
+  private async describeRecord(scope: Scope, record: RuleSetRecord, lines: string[]): Promise<void> {
+    const a = scope.active.get(record.name);
+    const src = sourceState(record);
+    const status = !record.confirmed
+      ? "等待确认"
+      : src.kind === "same"
+        ? "已生效"
+        : src.kind === "missing"
+          ? "已生效（skill 中的规则文件夹不见了）"
+          : `已生效，skill 有改动等待确认（${src.files.length} 个文件）`;
+    lines.push(`■ ${record.name}：${status}`, `  来源：${record.source}`);
+    if (!a) return;
+    for (const r of a.ruleSet.rules) {
+      const unsupported = scope.project.host ? remoteUnsupported(r) : undefined;
+      lines.push(`  - ${r.id}：${r.when.event} → ${r.do.type}${r.do.type === "script" && r.do.background ? "（后台）" : ""}${unsupported ? "（远端不执行）" : ""}`);
+    }
+    const p = a.ruleSet.protect;
+    if (p.deny.length) lines.push(`  不能编辑：${p.deny.join("、")}`);
+    if (p.ask.length) lines.push(`  编辑前先问：${p.ask.join("、")}`);
+    try {
+      const copy = await scope.site.copyState(scope.project, record, this.store);
+      if (copy.kind === "differs" || copy.kind === "missing") lines.push(`  项目副本 checks/${record.name}/ 与已确认的规则不同`);
+    } catch (error) {
+      lines.push(`  项目副本无法检查：${(error as Error).message}`);
+    }
+  }
+
   /** 用户确认改动后的规则。 */
   async confirmCommand(name: string | undefined): Promise<string> {
-    if (!this.project) return "没有项目";
+    if (!this.local) return "没有项目";
     if (!name) {
       this.host.notify("用法：/check confirm <name>", "warning");
       return "缺少名字";
     }
-    const record = this.store.repo(this.project.repoKey)[name];
+    const scope = (await this.commandScope(name)) as Scope;
+    const record = this.store.repo(scope.project.repoKey)[name];
     if (!record) {
       this.host.notify(`没有名为 ${name} 的规则集`, "warning");
       return "没有这个规则集";
     }
-    const result = await this.reviewAndConfirm(record.source, record);
+    const result = await this.reviewAndConfirm(scope, record.source, record);
     this.host.notify(result, result.startsWith("已生效") ? "info" : "warning");
     return result;
   }
 
-  private removeCommand(name: string | undefined): void {
-    if (!this.project || !name) return this.host.notify("用法：/check remove <name>", "warning");
-    if (!removeRecord(this.store, this.project, name)) return this.host.notify(`没有名为 ${name} 的规则集`, "warning");
-    this.tasks.stop((t) => t.key.startsWith(`${name}/`));
+  private async removeCommand(name: string | undefined): Promise<void> {
+    if (!this.local || !name) return this.host.notify("用法：/check remove <name>", "warning");
+    const scope = (await this.commandScope(name)) as Scope;
+    if (!removeRecord(this.store, scope.project, name)) return this.host.notify(`没有名为 ${name} 的规则集`, "warning");
+    this.tasks.stop((t) => t.key === `${name}` || t.key.startsWith(`${name}/`));
     this.restartRules();
-    this.host.notify(`已移除规则集 ${name}。项目中的 checks/${name}/ 副本（如有）保持不变。`, "info");
+    this.host.notify(`已移除规则集 ${name}${scope.project.host ? `（${where(scope)}）` : ""}。项目中的 checks/${name}/ 副本（如有）保持不变。`, "info");
   }
 
   private stopCommand(name: string | undefined, id: string | undefined): void {
     if (!name || !id) return this.host.notify("用法：/check stop <name> <id>", "warning");
-    const n = this.tasks.stop((t) => t.key === ruleKey(name, id));
+    const k = ruleKey(name, id);
+    const n = this.tasks.stop((t) => t.key === k || t.key.startsWith(`${k}@`));
     this.host.notify(n ? `已停止 ${name}/${id}` : `${name}/${id} 没有在运行`, n ? "info" : "warning");
   }
 
-  private manualCommand(name: string, id: string, args: string[]): void {
+  private async manualCommand(name: string, id: string, args: string[]): Promise<void> {
     if (this.isChild) return;
-    const f = this.find(name, id);
+    const f = this.find(await this.commandScope(name), name, id);
     if (typeof f === "string") return this.host.notify(f, "warning");
     if (f.rule.when.event !== "manual") return this.host.notify(`规则 ${f.key} 不是 manual 规则，不能手动运行`, "warning");
     if (f.rule.do.type === "agent") {
+      if (f.scope.project.host) return this.host.notify("远端项目暂不支持独立审查：审查者在本地运行，读不到远端文件。", "warning");
       const state = this.startReview(f, "user");
       this.host.notify(state === "started" ? `审查 ${f.key} 已在后台开始，完成后通知你。` : "本 worktree 已有一个审查在运行。", "info");
       return;
     }
-    this.startBackgroundScript(f, {}, "user", () => "", undefined, args);
+    this.startBackgroundScript(f, {}, "user", () => Promise.resolve(""), undefined, args);
   }
 
   // ── check_register ──────────────────────────────────────────────────────────
 
   async register(path: string, cwd: string): Promise<string> {
     if (this.isChild) return "已拒绝：子 agent 不能注册规则。";
-    if (!this.project) this.project = detectProject(cwd);
+    if (!this.local) this.setLocal(detectProject(cwd));
     if (!this.host.isProjectTrusted()) return "已拒绝：pi-check 只在 pi 已信任的项目中可用。请用户先用 /trust 信任本项目。";
+    // 连上远端时注册到当前远端 cwd 对应的远端项目
+    let scope = this.local as Scope;
+    const conn = this.connected();
+    if (conn) {
+      const r = await this.cwdScope();
+      if (!r.scope) return `已拒绝：已连上远端 ${conn.host}，但求不出远端项目${r.error ? `（${r.error}）` : ""}。`;
+      scope = r.scope;
+    }
+    // check/ 文件夹是本机路径（skill 在本机）
     const dir = resolveCheckDir(path, cwd);
-    if (!dir) return `字段有误：${path} 中找不到 check.toml（参数应为 skill 中 check/ 文件夹的路径）。`;
+    if (!dir) return `字段有误：${path} 中找不到 check.toml（参数应为 skill 中 check/ 文件夹在本机的路径）。`;
     const inspected = inspectSource(dir);
     if ("problems" in inspected) return `字段有误，没有注册：\n${inspected.problems.map((p) => `- ${p}`).join("\n")}`;
     const name = inspected.ruleSet.name;
     if (RESERVED_NAMES.has(name)) return `字段有误：${name} 是保留字。`;
-    const existing = this.store.repo(this.project.repoKey)[name];
+    const at = scope.project.host ? `（${where(scope)}）` : "";
+    const existing = this.store.repo(scope.project.repoKey)[name];
     if (existing?.confirmed && existing.source === dir) {
       const src = sourceState(existing);
-      const copy = this.copyNote(existing);
-      if (src.kind === "same") return `已生效：${this.summary(this.active.get(name)?.ruleSet ?? inspected.ruleSet)}${copy}`;
+      const copy = await this.copyNote(scope, existing);
+      if (src.kind === "same") return `已生效${at}：${this.summary(scope.active.get(name)?.ruleSet ?? inspected.ruleSet)}${copy}`;
       if (!this.host.hasUI()) {
-        return `等待确认：规则有改动，旧规则继续生效。请用户运行 /check confirm ${name}。${copy}`;
+        return `等待确认${at}：规则有改动，旧规则继续生效。请用户运行 /check confirm ${name}。${copy}`;
       }
     }
-    if (!existing?.confirmed || existing.source !== dir) recordPending(this.store, this.project, dir, inspected.ruleSet);
-    if (!this.host.hasUI()) return `等待确认：请用户运行 /check confirm ${name} 后规则才生效。`;
-    const record = this.store.repo(this.project.repoKey)[name] as RuleSetRecord;
-    const result = await this.reviewAndConfirm(dir, existing?.source === dir ? record : { ...record, source: dir });
-    return result;
+    if (!existing?.confirmed || existing.source !== dir) recordPending(this.store, scope.project, dir, inspected.ruleSet);
+    if (!this.host.hasUI()) return `等待确认${at}：请用户运行 /check confirm ${name} 后规则才生效。`;
+    const record = this.store.repo(scope.project.repoKey)[name] as RuleSetRecord;
+    return this.reviewAndConfirm(scope, dir, existing?.source === dir ? record : { ...record, source: dir });
   }
 
   /** 向用户展示全部规则（及改动的文件），确认后保存快照。 */
-  private async reviewAndConfirm(dir: string, record: RuleSetRecord): Promise<string> {
-    const project = this.project as Project;
+  private async reviewAndConfirm(scope: Scope, dir: string, record: RuleSetRecord): Promise<string> {
+    const project = scope.project;
+    const at = project.host ? `（${where(scope)}）` : "";
     const inspected = inspectSource(dir);
     if ("problems" in inspected) return `字段有误：\n${inspected.problems.map((p) => `- ${p}`).join("\n")}`;
     const rs = inspected.ruleSet;
     const src = record.confirmed && record.source === dir ? sourceState(record) : undefined;
-    if (src?.kind === "same") return `已生效：${this.summary(rs)}`;
+    if (src?.kind === "same") return `已生效${at}：${this.summary(rs)}`;
     const changedFiles = src?.kind === "changed" ? src.files : undefined;
     const replacing = record.confirmed && record.source !== dir ? record.source : undefined;
-    const ok = await this.host.confirmRuleSet(buildConfirmView(rs, dir, { changedFiles, replacing }));
+    const ok = await this.host.confirmRuleSet(buildConfirmView(rs, project.host ? `${dir}\n生效于 ${where(scope)}` : dir, { changedFiles, replacing }));
     if (!ok) {
       return record.confirmed ? `已拒绝：用户没有确认改动，旧规则继续生效。` : `已拒绝：用户没有确认，规则不生效。`;
     }
     const confirmed = confirmRecord(this.store, project, dir, rs);
     let copyNote = "";
     if (confirmed.copyToProject) {
-      const changed = writeProjectCopy(project, confirmed, this.store);
-      if (changed.length) {
-        copyNote = `\n项目副本已更新（${changed.length} 个文件），请提交 checks/${rs.name}/。`;
-        this.host.sendToAgent(`${tag} 用户确认了规则集 ${rs.name}，项目里的 checks/${rs.name}/ 已更新，请提交这些改动。`, { wake: false });
+      try {
+        const changed = await scope.site.writeCopy(project, confirmed, this.store);
+        if (changed.length) {
+          copyNote = `\n项目副本已更新（${changed.length} 个文件），请提交 checks/${rs.name}/。`;
+          this.host.sendToAgent(`${tag} 用户确认了规则集 ${rs.name}，项目里的 checks/${rs.name}/ 已更新${at}，请提交这些改动。`, { wake: false });
+        }
+      } catch (error) {
+        copyNote = `\n注意：项目副本 checks/${rs.name}/ 没能写入（${(error as Error).message}）。需要时请用户重新运行 /check confirm ${rs.name}。`;
       }
     }
     this.restartRules();
-    return `已生效：${this.summary(rs)}${copyNote}`;
+    return `已生效${at}：${this.summary(rs)}${copyNote}`;
   }
 
-  private copyNote(record: RuleSetRecord): string {
-    if (!this.project) return "";
-    const c = copyState(this.project, record, this.store);
+  private async copyNote(scope: Scope, record: RuleSetRecord): Promise<string> {
+    let c;
+    try {
+      c = await scope.site.copyState(scope.project, record, this.store);
+    } catch (error) {
+      return `\n注意：无法检查项目里的 checks/${record.name}/（${(error as Error).message}）。`;
+    }
     if (c.kind === "missing") return `\n注意：项目里缺少规则副本 checks/${record.name}/，请用户运行 /check confirm ${record.name} 重新生成。`;
     if (c.kind === "differs") {
       return `\n注意：项目里的 checks/${record.name}/ 与已确认的规则不同（可能切到了旧分支）：${c.files.join("、")}。操作不受影响；需要时请用户运行 /check confirm ${record.name}。`;
@@ -756,7 +1194,11 @@ export class Engine {
     this.timers = [];
     this.reload();
     this.startTimers();
-    this.baselineSeen();
+    if (this.local) void this.baselineSeen(this.local);
+    for (const scope of this.remoteScopes.values()) {
+      scope.seen.clear();
+      this.prepareRemote(scope);
+    }
     this.updateStatus();
   }
 
@@ -773,11 +1215,11 @@ export class Engine {
     });
   }
 
-  private reportStaleness(): void {
-    if (!this.project) return;
-    for (const record of Object.values(this.store.repo(this.project.repoKey))) {
+  private async reportStaleness(scope: Scope): Promise<void> {
+    const at = scope.project.host ? `（${where(scope)}）` : "";
+    for (const record of Object.values(this.store.repo(scope.project.repoKey))) {
       if (!record.confirmed) {
-        this.tellUser(`规则集 ${record.name} 等待确认`, `运行 /check confirm ${record.name} 后生效。`, "info");
+        this.tellUser(`规则集 ${record.name} 等待确认${at}`, `运行 /check confirm ${record.name} 后生效。`, "info");
         continue;
       }
       const src = sourceState(record);
@@ -790,19 +1232,19 @@ export class Engine {
       } else if (src.kind === "missing") {
         this.tellUser(`规则集 ${record.name} 的来源不见了`, `${record.source}\n仍按已确认的快照执行。移除：/check remove ${record.name}`, "warning");
       }
-      const note = this.copyNote(record);
+      const note = await this.copyNote(scope, record);
       if (note) {
-        this.tellUser(`规则集 ${record.name} 的项目副本过期`, note.trim(), "info");
+        this.tellUser(`规则集 ${record.name} 的项目副本过期${at}`, note.trim(), "info");
         this.pendingContext.push(`${tag}${note}`);
       }
     }
   }
 
-  // ── timer ───────────────────────────────────────────────────────────────────
+  // ── timer（只在本机项目） ───────────────────────────────────────────────────
 
   private startTimers(): void {
-    if (this.isChild || this.disposed) return;
-    for (const f of this.rules("timer")) {
+    if (this.isChild || this.disposed || !this.local) return;
+    for (const f of this.rules(this.local, "timer")) {
       const when = f.rule.when;
       if (when.event !== "timer") continue;
       if (when.everyMs) {
@@ -826,11 +1268,11 @@ export class Engine {
     }
   }
 
-  fireTimer(f: Found): void {
+  async fireTimer(f: Found): Promise<void> {
     if (this.disposed) return;
     const when = f.rule.when;
     if (when.event !== "timer") return;
-    const scope = when.changed ? this.changedSincePass(f.key, when.changed) : undefined;
+    const scope = when.changed ? await this.changedSincePassFresh(f.scope, f.key, when.changed) : undefined;
     if (scope && scope.changed.length === 0) return;
     if (f.rule.do.type === "agent") {
       this.startReview(f, "timer");
@@ -840,54 +1282,41 @@ export class Engine {
       f,
       scope ? { files: scope.changed } : {},
       "timer",
-      () => (when.changed ? this.fingerprintGlobs(when.changed) : ""),
+      () => (when.changed ? this.fingerprintGlobs(f.scope, when.changed) : Promise.resolve("")),
       scope?.current,
     );
   }
 
   // ── 文件指纹 ────────────────────────────────────────────────────────────────
 
-  private editGlobs(): string[] {
+  private editGlobs(scope: Scope): string[] {
     const out: string[] = [];
-    for (const f of this.rules("tool_result")) if (f.rule.when.event === "tool_result") out.push(...f.rule.when.edit);
+    for (const f of this.rules(scope, "tool_result")) if (f.rule.when.event === "tool_result") out.push(...f.rule.when.edit);
     return out;
   }
 
-  private baselineSeen(): void {
-    this.seen.clear();
-    const globs = this.editGlobs();
-    if (!this.project || globs.length === 0) return;
-    for (const rel of listProjectFiles(this.project)) {
-      if (matchesAny(rel, globs)) this.seen.set(rel, this.hasher.hash(join(this.project.root, rel)));
-    }
+  private async baselineSeen(scope: Scope): Promise<void> {
+    scope.seen.clear();
+    const globs = this.editGlobs(scope);
+    if (globs.length === 0) return;
+    for (const [rel, h] of Object.entries(await scope.site.hashGlobs(scope.project, globs))) scope.seen.set(rel, h);
   }
 
-  private markSeen(files: string[]): void {
-    if (!this.project) return;
-    for (const rel of files) this.seen.set(rel, this.hasher.hash(join(this.project.root, rel)));
+  /** 内容变了、还没被 tool_result 规则检查过的文件（本机项目）。 */
+  async unseenFiles(): Promise<string[]> {
+    const scope = this.local;
+    if (!scope) return [];
+    const globs = this.editGlobs(scope);
+    if (globs.length === 0) return [];
+    const all = await scope.site.hashGlobs(scope.project, globs);
+    return Object.keys(all).filter((rel) => all[rel] !== "-" && scope.seen.get(rel) !== all[rel]);
   }
 
-  /** 内容变了、还没被 tool_result 规则检查过的文件。 */
-  unseenFiles(): string[] {
-    const globs = this.editGlobs();
-    if (!this.project || globs.length === 0) return [];
-    const out: string[] = [];
-    for (const rel of listProjectFiles(this.project)) {
-      if (!matchesAny(rel, globs)) continue;
-      const h = this.hasher.hash(join(this.project.root, rel));
-      if (h !== "-" && this.seen.get(rel) !== h) out.push(rel);
-    }
-    return out;
-  }
-
-  /** 与上次通过时比较，改动（含新增、删除）的文件。 */
-  changedSincePass(key: string, globs: string[]): { changed: string[]; current: Record<string, string> } {
-    const project = this.project as Project;
+  /** 与上次通过时比较，改动（含新增、删除）的文件。all：项目中（至少包含 globs 所匹配的）文件指纹。 */
+  private changedSincePass(scope: Scope, key: string, globs: string[], all: Record<string, string>): { changed: string[]; current: Record<string, string> } {
     const current: Record<string, string> = {};
-    for (const rel of listProjectFiles(project)) {
-      if (matchesAny(rel, globs)) current[rel] = this.hasher.hash(join(project.root, rel));
-    }
-    const pass = this.store.readState(project.worktreeKey).passed[key];
+    for (const [rel, h] of Object.entries(all)) if (matchesAny(rel, globs)) current[rel] = h;
+    const pass = this.store.readState(scope.project.worktreeKey).passed[key];
     if (!pass) return { changed: Object.keys(current).sort(), current };
     const changed = new Set<string>();
     for (const [rel, h] of Object.entries(current)) if (pass.files[rel] !== h) changed.add(rel);
@@ -895,62 +1324,88 @@ export class Engine {
     return { changed: [...changed].sort(), current };
   }
 
-  private savePass(key: string, files: Record<string, string>): void {
-    if (!this.project) return;
-    this.store.updateState(this.project.worktreeKey, (s) => {
+  private async changedSincePassFresh(scope: Scope, key: string, globs: string[]): Promise<{ changed: string[]; current: Record<string, string> }> {
+    return this.changedSincePass(scope, key, globs, await scope.site.hashGlobs(scope.project, globs));
+  }
+
+  private savePass(scope: Scope, key: string, files: Record<string, string>): void {
+    this.store.updateState(scope.project.worktreeKey, (s) => {
       s.passed[key] = { files, at: new Date().toISOString() };
     });
   }
 
-  private fingerprint(files: string[]): string {
-    return this.project ? this.hasher.fingerprint(this.project.root, files) : "";
+  private async fingerprint(scope: Scope, files: string[]): Promise<string> {
+    return combineHashes(await scope.site.hashFiles(scope.project, files));
   }
 
-  private fingerprintGlobs(globs: string[]): string {
-    if (!this.project) return "";
-    return this.fingerprint(listProjectFiles(this.project).filter((rel) => matchesAny(rel, globs)));
+  private async fingerprintGlobs(scope: Scope, globs: string[]): Promise<string> {
+    return combineHashes(await scope.site.hashGlobs(scope.project, globs));
   }
 
   // ── 工具函数 ────────────────────────────────────────────────────────────────
 
-  private *rules(event: EventName): Generator<Found> {
-    for (const active of this.active.values()) {
+  private *rules(scope: Scope | undefined, event: EventName): Generator<Found> {
+    if (!scope) return;
+    for (const active of scope.active.values()) {
       for (const rule of active.ruleSet.rules) {
-        if (rule.when.event === event) yield { active, rule, key: ruleKey(active.ruleSet.name, rule.id) };
+        if (rule.when.event !== event) continue;
+        // 远端不执行的规则（审查、定时）不参与匹配
+        if (scope.project.host && remoteUnsupported(rule)) continue;
+        yield { scope, active, rule, key: scopeKey(scope, active.ruleSet.name, rule.id) };
       }
     }
   }
 
-  private find(name: string, id: string): Found | string {
-    const active = this.active.get(name);
-    if (!active) return `没有已生效的规则集 ${name}`;
+  private find(scope: Scope | undefined, name: string, id: string): Found | string {
+    const active = scope?.active.get(name);
+    if (!scope || !active) return `没有已生效的规则集 ${name}`;
     const rule = active.ruleSet.rules.find((r) => r.id === id);
     if (!rule) return `规则集 ${name} 中没有规则 ${id}`;
-    return { active, rule, key: ruleKey(name, id) };
+    return { scope, active, rule, key: scopeKey(scope, name, id) };
   }
 
-  private vars(active: Active): Vars {
-    return { here: active.snapshot, project: (this.project as Project).root };
+  private vars(f: Found): Vars {
+    return { here: f.scope.site.here(f.active, f.scope.project), project: f.scope.project.root };
   }
 
-  private async runScriptRule(
-    f: Found,
-    extra: Partial<Vars>,
-    initiator: Initiator,
-    signal?: AbortSignal,
-    extraArgs?: string[],
-  ): Promise<RunResult> {
+  private siteRun(f: Found, extra: Partial<Vars>, signal?: AbortSignal, extraArgs?: readonly string[]): SiteRun {
     const action = f.rule.do as ScriptDo;
-    const res = await runScript({
+    return {
+      active: f.active,
+      project: f.scope.project,
       run: action.run,
-      vars: { ...this.vars(f.active), ...extra },
       timeoutMs: action.timeoutMs,
-      ...(signal ? { signal } : {}),
+      ...(extra.files ? { files: extra.files } : {}),
+      ...(extra.command !== undefined ? { command: extra.command } : {}),
       ...(extraArgs ? { extraArgs } : {}),
-      env: { PI_CHECK: "1", PI_CHECK_RULE: f.key, PI_CHECK_EVENT: f.rule.when.event },
-    });
+      ...(signal ? { signal } : {}),
+      env: { PI_CHECK: "1", PI_CHECK_RULE: ruleKey(f.active.ruleSet.name, f.rule.id), PI_CHECK_EVENT: f.rule.when.event },
+    };
+  }
+
+  private async runScriptRule(f: Found, extra: Partial<Vars>, initiator: Initiator, signal?: AbortSignal, extraArgs?: string[]): Promise<RunResult> {
+    const res = await f.scope.site.run(this.siteRun(f, extra, signal, extraArgs));
     this.record(f, initiator, res.verdict, res.output, res.durationMs);
     return res;
+  }
+
+  /** 运行多条 script 规则；同一位置的合并成一次（远端一次 exec）。结果与输入顺序相同。 */
+  private async runScriptRules(runs: readonly { f: Found; extra: Partial<Vars>; initiator: Initiator }[]): Promise<RunResult[]> {
+    const results: RunResult[] = new Array(runs.length);
+    const bySite = new Map<Site, number[]>();
+    for (const [i, r] of runs.entries()) bySite.set(r.f.scope.site, [...(bySite.get(r.f.scope.site) ?? []), i]);
+    await Promise.all(
+      [...bySite].map(async ([site, idx]) => {
+        const out = await site.runMany(idx.map((i) => this.siteRun((runs[i] as (typeof runs)[number]).f, (runs[i] as (typeof runs)[number]).extra)));
+        for (const [k, i] of idx.entries()) {
+          const res = out[k] as RunResult;
+          const r = runs[i] as (typeof runs)[number];
+          results[i] = res;
+          this.record(r.f, r.initiator, res.verdict, res.output, res.durationMs);
+        }
+      }),
+    );
+    return results;
   }
 
   private record(f: Found, initiator: Initiator, verdict: Report["verdict"], output: string, durationMs?: number): void {
@@ -958,9 +1413,13 @@ export class Engine {
     if (this.recent.length > RECENT_LIMIT) this.recent.splice(0, this.recent.length - RECENT_LIMIT);
   }
 
-  /** 规则程序出错或超时：只告诉用户，不要求 agent 改代码。 */
+  /** 规则程序出错、超时或没能运行：只告诉用户，不要求 agent 改代码。 */
   private reportRuleError(key: string, res: RunResult): void {
-    this.tellUser(`规则 ${key} 自己出错`, `${res.output || "（没有输出）"}\n这不是被检查代码的问题，没有要求 agent 修改。`, "error");
+    this.tellUser(
+      `规则 ${key} ${res.notRun ? "没能运行" : "自己出错"}`,
+      `${res.output || "（没有输出）"}\n这不是被检查代码的问题，没有要求 agent 修改。`,
+      "error",
+    );
   }
 
   tellUser(title: string, body: string, level: UserEntry["level"]): void {
@@ -973,11 +1432,14 @@ export class Engine {
   private updateStatus(): void {
     if (this.disposed) return;
     const tasks = this.tasks.list();
-    if (tasks.length === 0) {
-      this.host.setStatus(this.active.size > 0 ? `✓ check` : undefined);
+    if (tasks.length > 0) {
+      this.host.setStatus(`⟳ check: ${tasks.map((t) => t.key).join(", ")}`);
       return;
     }
-    this.host.setStatus(`⟳ check: ${tasks.map((t) => t.key).join(", ")}`);
+    const conn = this.connected();
+    const remote = conn ? [...this.remoteScopes.values()].find((s) => s.project.host === conn.host && s.active.size > 0 && insidePosix(conn.cwd, s.project.root)) : undefined;
+    if (remote) this.host.setStatus(`✓ check ⇄ ${conn?.host}`);
+    else this.host.setStatus(this.active.size > 0 ? `✓ check` : undefined);
   }
 
   /** 测试用：当前的计数 */
@@ -992,6 +1454,13 @@ export class Engine {
   hasProjectCopy(name: string): boolean {
     return !!this.project && existsSync(projectCopyDir(this.project, name));
   }
+}
+
+/** 规则在远端项目中不执行的原因；能执行时 undefined */
+function remoteUnsupported(r: Rule): string | undefined {
+  if (r.do.type === "agent") return "独立审查的审查者在本地运行，读不到远端文件，远端项目暂不支持。";
+  if (r.when.event === "timer") return "定时规则只在本机项目中运行。";
+  return undefined;
 }
 
 function elapsed(since: Date): string {

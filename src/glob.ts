@@ -5,18 +5,18 @@
 
 const cache = new Map<string, RegExp>();
 
-export function globToRegExp(glob: string): RegExp {
-  const hit = cache.get(glob);
-  if (hit) return hit;
+/** 通配转成正则源码。flavor = "ere" 时生成 grep -E 可用的写法（分组不用 `(?:`）。 */
+function globSource(glob: string, flavor: "js" | "ere"): string {
+  const group = flavor === "js" ? "(?:" : "(";
   let out = "^";
   let braceDepth = 0;
   for (let i = 0; i < glob.length; ) {
     const rest = glob.slice(i);
     if (rest.startsWith("**/")) {
-      out += "(?:.*/)?";
+      out += `${group}.*/)?`;
       i += 3;
     } else if (rest === "/**") {
-      out += "(?:/.*)?";
+      out += `${group}/.*)?`;
       i += 3;
     } else if (rest.startsWith("**")) {
       out += ".*";
@@ -27,7 +27,7 @@ export function globToRegExp(glob: string): RegExp {
       else if (ch === "?") out += "[^/]";
       else if (ch === "{") {
         braceDepth++;
-        out += "(?:";
+        out += group;
       } else if (ch === "}" && braceDepth > 0) {
         braceDepth--;
         out += ")";
@@ -36,9 +36,20 @@ export function globToRegExp(glob: string): RegExp {
       i++;
     }
   }
-  const re = new RegExp(`${out}$`);
+  return `${out}$`;
+}
+
+export function globToRegExp(glob: string): RegExp {
+  const hit = cache.get(glob);
+  if (hit) return hit;
+  const re = new RegExp(globSource(glob, "js"));
   cache.set(glob, re);
   return re;
+}
+
+/** 一组通配合成一个 POSIX ERE（供远端 `grep -zE` 使用），与 matchesAny 的结果相同。 */
+export function globsToERE(globs: readonly string[]): string {
+  return globs.map((g) => `(${globSource(g, "ere")})`).join("|");
 }
 
 export function matchesAny(path: string, globs: readonly string[]): boolean {

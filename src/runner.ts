@@ -15,6 +15,8 @@ export interface RunResult {
   code: number | null;
   timedOut: boolean;
   durationMs: number;
+  /** 规则程序根本没有运行（远端不可用、exec 失败）的原因；这时 verdict 为 error */
+  notRun?: string;
 }
 
 export interface Vars {
