@@ -307,6 +307,25 @@ describe("远端项目：tool_call 与保护", () => {
     assert.equal(await r.engine.toolCall("bash", { command: "ls" }, r.root, "e"), undefined);
   });
 
+  it("工具仍指向正在重连的主机（selected）：等它连上再按远端检查，不当作本机操作；等不到时问用户", async () => {
+    const r = await remoteSetup(body, files);
+    await registerRemote(r);
+    r.provider.set({ connected: false, selected: "moon" });
+    await settle(r.engine);
+    const pending = r.engine.toolCall("write", { path: "experiments/a/r.json" }, r.root, "s1");
+    await new Promise((res) => setTimeout(res, 30));
+    r.provider.set({ connected: true, host: "moon", cwd: r.rroot });
+    assert.match((await pending)?.reason ?? "", /远端 moon.*protect\.deny/);
+    // 改连别的主机：不再等，按当时的状态处理
+    r.provider.set({ connected: false, selected: "moon" });
+    await settle(r.engine);
+    const other = r.engine.toolCall("write", { path: "experiments/b.json" }, r.root, "s2");
+    await new Promise((res) => setTimeout(res, 30));
+    r.provider.set({ connected: false });
+    r.host.ui = false;
+    assert.match((await other)?.reason ?? "", /正在连接或重连.*已拦下/s);
+  });
+
   it("远端求不出项目时：tool_call 问用户，无法询问时拦下", async () => {
     const r = await remoteSetup(body, files);
     await registerRemote(r);
@@ -360,7 +379,7 @@ describe("远端项目：agent_settled、补查与其他", () => {
     assert.match((await r.engine.turnEnd()) ?? "", /a\.py：去掉 BAD/);
   });
 
-  it("session_start 规则在连上远端时运行一次；/check 列表注明远端不执行的规则", async () => {
+  it("session_start 规则在连上远端时运行一次；/check 列表列出远端项目的规则", async () => {
     const r = await remoteSetup(
       toml(
         "demo",
@@ -376,21 +395,85 @@ describe("远端项目：agent_settled、补查与其他", () => {
     await e2.start(r.root, "startup");
     await settle(e2);
     assert.match(e2.beforeAgentStart(true) ?? "", new RegExp(`远端要点 ${r.rroot}`));
-    assert.ok(r.host.entries.some((e) => /audit 在远端不执行/.test(e.title)));
+    assert.ok(!r.host.entries.some((e) => /在远端不执行/.test(e.title)));
     await e2.command("");
     const body = r.host.entries.at(-1)?.body ?? "";
     assert.match(body, /【远端】远端 moon:/);
-    assert.match(body, /audit：manual → agent（远端不执行）/);
+    assert.match(body, /audit：manual → agent\n/);
     assert.match(r.host.status ?? "", /⇄ moon/);
   });
 
-  it("check_run 遇到远端项目时报错", async () => {
+  it("远端项目的独立审查：prompt 在远端运行，审查者读本机镜像，审查文件由程序生成后写回远端", async () => {
+    // prompt：没有 audit.md 或指纹不对时打印任务（退出码 3）；带回复时输出加上指纹的完整文件
+    const PROMPT_JS = `
+const fs = require("fs"), crypto = require("crypto");
+const fp = crypto.createHash("sha256").update(fs.readFileSync("src/a.py")).digest("hex").slice(0, 8);
+const reply = process.env.PI_CHECK_REVIEW_REPLY;
+if (reply) { process.stdout.write("<!-- fp: " + fp + " -->\\n" + fs.readFileSync(reply, "utf8")); process.exit(0); }
+const cur = fs.existsSync("review/audit.md") ? fs.readFileSync("review/audit.md", "utf8") : "";
+if (cur.startsWith("<!-- fp: " + fp + " -->")) { console.log("审查有效"); process.exit(0); }
+console.log("审查 src/a.py（" + fp + "）"); process.exit(3);`;
     const r = await remoteSetup(
-      toml("demo", rule("audit", `event = "manual"`, `type = "agent"\nprompt = "task.md"\noutput = "review/audit.md"`), `[protect]\ndeny = ["review/audit.md"]`),
+      toml(
+        "demo",
+        rule("audit", `event = "manual"`, `type = "agent"\nprompt = ["${NODE}", "{here}/rules/prompt.js"]\noutput = "review/audit.md"`),
+        `[protect]\ndeny = ["review/audit.md"]`,
+      ),
+      { "rules/prompt.js": PROMPT_JS },
+    );
+    write(r.rroot, "src/a.py", "x = 1\n");
+    writeFileSync(join(r.rroot, "big.bin"), Buffer.alloc(2 * 1024 * 1024));
+    await registerRemote(r);
+    const seen: { cwd: string; task: string; files: string[] }[] = [];
+    r.host.reviewer = {
+      describe: () => "假审查者",
+      async run(req) {
+        seen.push({ cwd: req.cwd, task: req.task, files: readdirSync(req.cwd, { recursive: true }).map(String).sort() });
+        return { ok: true, text: "意见：无", by: "假审查者" };
+      },
+    };
+    const started = await r.engine.agentRunReview("demo", "audit");
+    assert.match(started, /^已开始/, JSON.stringify(r.host.entries.slice(-2)));
+    const { until } = await import("./helpers.ts");
+    await until(() => r.host.toAgent.some((m) => /独立审查 .*demo\/audit/.test(m.text)), 20000);
+    const msg = r.host.toAgent.find((m) => /独立审查/.test(m.text))?.text ?? "";
+    assert.match(msg, /审查完成，意见已写入 review\/audit\.md/);
+    assert.match(msg, /只读副本（.*跳过 1 个大于 1 MB 的文件/);
+    // 审查者读的是本机镜像，不是远端目录；镜像中有源码，没有大文件；审查结束后镜像删掉
+    assert.equal(seen.length, 1);
+    assert.notEqual(seen[0]?.cwd, r.rroot);
+    assert.match(seen[0]?.task ?? "", /审查 src\/a\.py/);
+    assert.ok(seen[0]?.files.includes(join("src", "a.py")));
+    assert.ok(!seen[0]?.files.includes("big.bin"));
+    assert.ok(!existsSync(seen[0]?.cwd ?? ""));
+    // 文件写在远端，带程序生成的指纹；再发起时仍然有效
+    const { readFileSync } = await import("node:fs");
+    assert.match(readFileSync(join(r.rroot, "review/audit.md"), "utf8"), /^<!-- fp: [0-9a-f]{8} -->\n意见：无/);
+    assert.match(await r.engine.agentRunReview("demo", "audit"), /^仍然有效/);
+  });
+
+  it("远端项目的定时规则：连上时在远端运行，断开时跳过", async () => {
+    const r = await remoteSetup(
+      toml("demo", rule("tick", `event = "timer"\nevery = "1h"`, `type = "script"\nrun = ["${NODE}", "-e", "console.log('BAD ' + process.cwd()); process.exit(3)"]`)),
       {},
     );
-    assert.match(await registerRemote(r), /^已生效/);
-    assert.match(await r.engine.agentRunReview("demo", "audit"), /远端项目暂不支持独立审查/);
+    await registerRemote(r);
+    const e2 = new Engine(r.host, r.store);
+    await e2.start(r.root, "startup");
+    await settle(e2);
+    const scope = [...e2.remoteScopes.values()][0];
+    assert.ok(scope, "连上时建立远端作用域");
+    const found = { scope, active: scope.active.get("demo"), rule: scope.active.get("demo")?.ruleSet.rules[0], key: "demo/tick@moon" } as never;
+    r.host.idle = false;
+    await e2.fireTimer(found);
+    const { until } = await import("./helpers.ts");
+    await until(() => r.host.toAgent.some((m) => /后台检查 .*tick/.test(m.text)));
+    assert.match(r.host.toAgent.at(-1)?.text ?? "", new RegExp(`BAD ${r.rroot}`));
+    const before = r.provider.execs.length;
+    r.provider.set({ connected: false });
+    await settle(e2);
+    await e2.fireTimer(found);
+    assert.equal(r.provider.execs.length, before, "断开时不运行");
   });
 
   it("/check <name> <id> 在远端运行 manual 规则", async () => {

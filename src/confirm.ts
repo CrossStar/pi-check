@@ -64,7 +64,7 @@ export function buildConfirmView(
   for (const r of rs.rules) {
     sections.push({ label: r.id, when: whenLabel(r), summary: ruleSummary(r), body: ruleBody(r) });
   }
-  const counts = [`${rs.rules.length} 条规则`];
+  const counts = rs.rules.length || !(rs.protect.deny.length + rs.protect.ask.length) ? [`${rs.rules.length} 条规则`] : [];
   if (rs.protect.deny.length + rs.protect.ask.length) counts.push(`${rs.protect.deny.length + rs.protect.ask.length} 处保护`);
   if (rs.copyToProject) counts.push(`复制到 checks/${rs.name}/`);
   return { name: rs.name, source, overview: counts.join(" · "), sections };

@@ -64,6 +64,8 @@ pi --no-extensions -e ./extensions/index.ts
 
 会话开始（以及还没找到提供者时的每次用户输入）先 ping 再取 state，之后跟踪广播。没有回应就当作没有远端，一切与原来相同。
 
+state 未连接时可以带 `selected: <主机>`：工具仍指向这台主机（连接中、重连中、离线），这时调用的工具会等它，不在本机执行。pi-check 遇到这种 tool_call 时最多等 20 秒，连上后按远端检查；等不到（或改连了别的主机）时按规则程序出错处理，问用户是否放行，无法询问时拦下。这样不会把远端编辑误当本机操作而漏掉保护。
+
 连上远端时，远端项目的身份是「主机 + 远端项目根目录」（`git rev-parse --show-toplevel`，不是 git 时用 cwd），注册记录的键形如 `ssh://moon/mnt/home/.../proj/.git`。`check_register` 注册到当前远端 cwd 所在的远端项目；check/ 的路径仍是本机路径（skill 在本机）。
 
 | 规则 | 远端 |
@@ -73,8 +75,8 @@ pi --no-extensions -e ./extensions/index.ts
 | tool_result | 带 `details.sshHost` 的编辑在 turn_end 按「主机 + 根目录」分组，一次 exec 运行 |
 | agent_settled、停下时补查 | 远端有操作时，一次 exec 批量求指纹（`git ls-files` / `find` + `sha256sum`），只传改过的文件 |
 | session_start、session_compact、`/check <name> <id>` | 在远端运行（session_start 在连上远端项目时运行一次） |
-| timer | 远端不执行（只在本机项目）；`/check` 中注明，第一次遇到时通知一次 |
-| type = agent（独立审查） | 远端不执行：审查者在本地，读不到远端文件；`check_run` 报「远端项目暂不支持独立审查」 |
+| timer | 到点时远端连着就在远端运行；没连上就跳过这一次（记在最近结果中），不排队 |
+| type = agent（独立审查） | prompt 命令在远端运行，output 写回远端（原子写入）；审查者读远端项目的本机只读镜像：`git ls-files`（不是 git 时 `find`）列出的文件，跳过大于 1 MB 的文件，压缩后上限 64 MB，分块取回，审查结束后删除。结果说明中写明读的是镜像、跳过了几个文件 |
 
 规则程序在远端运行：快照（tests/ 除外）按内容哈希缓存在远端 `~/.cache/pi-check/snapshots/<hash>/`，缺失时 tar.gz + base64 经 stdin 上传，解到临时目录再 `mv` 到位；`copy_to_project` 的规则集用远端项目里的 `checks/<name>/`。退出码只认带随机 nonce 的标记行，缺标记（cwd 进不去、连接断了）按「规则程序没能运行」处理；远端缺依赖（退出码 127）按「规则程序出错」处理。
 
@@ -117,7 +119,7 @@ npm run verify   # 类型检查 + 测试
 - 子 agent 的识别：pi-subagents 在同一进程中启动子 agent，pi-check 把同一进程中后启动、而主会话仍然存活的实例当作子 agent。
 - 审查者：设计中是另起的 pi 进程。现在 pi-subagents 可用时改用它的子 agent（经 `pi.events` 的 `subagents:rpc:spawn`），不可用、print/json 模式、规则指定了非默认的 `tools`、或调用失败时回退到 `pi -p`。设计原则「不依赖其他插件」仍成立：pi-subagents 是可选的。
 - 审查第 4 步：设计中是把回复原样写入 `output`，再运行 `prompt` 看是否有效，格式不对就恢复旧文件。实际中审查者常漏抄指纹，整份审查白做。现在改为由 `prompt` 命令在 `PI_CHECK_REVIEW_REPLY` 模式下生成最终文件（它加指纹）；它报告缺内容时把说明交回审查者整理一次格式（不重新审查）；仍不行、审查期间内容改过、或规则程序出错时，原始回复存到 `<agentDir>/pi-check/reviews/<worktree>/`，通知中有路径。`prompt` 是任务文件时仍原样写入。
-- 远端项目（设计之外）：见上文「远端项目」。timer 与独立审查只在本机项目中执行。
+- 远端项目（设计之外）：见上文「远端项目」。
 - `check_request` 与 `/check requests`（设计之外）：设计中只由用户执行的规则，agent 只能请用户自己输入命令；现在 agent 可以登记请求，用户在列表中处理，结果自动回告 agent。`requests` 成为保留字，不能用作规则集名字。
 - 命令匹配按设计先去掉引号，所以 `echo "git push --force"` 中的文字也会被匹配；这是有意的取舍，宁可多拦。
 

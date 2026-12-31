@@ -27,7 +27,7 @@ import {
 import { nextCron, parseCron } from "./cron.ts";
 import { detectProject, isInside, type Project, projectRelative, realPath } from "./project.ts";
 import { type DirInfo, type Remote, RemoteError, RemoteSite, remoteProject, REMOTE_CACHE } from "./remote.ts";
-import { checkStillValid, runReview, type ReviewResult } from "./review.ts";
+import { checkStillValid, localReviewIO, runReview, type ReviewIO, type ReviewResult } from "./review.ts";
 import { PiPrintReviewer, type Reviewer } from "./reviewer.ts";
 import { clip, clipAll, PER_RULE_LIMIT, substitute, type RunResult, type Vars } from "./runner.ts";
 import { matchCommands, programWords, splitArgs, splitCommandWords } from "./shell.ts";
@@ -124,6 +124,8 @@ export interface SettleOutcome {
 export type BlockDecision = { block: true; reason: string } | undefined;
 
 type Connected = { connected: true; host: string; cwd: string };
+/** 工具所指的主机正在连接、重连时，tool_call 最多等这么久 */
+const SELECTED_WAIT_MS = 20_000;
 
 const ruleKey = (name: string, id: string) => `${name}/${id}`;
 const tag = "[pi-check]";
@@ -158,7 +160,6 @@ export class Engine {
   private turnNotices: string[] = [];
   /** 执行前已按远端检查过的工具调用 */
   private remoteCalls = new Set<string>();
-  private notifiedOnce = new Set<string>();
   /** 本轮用户输入后的计数 */
   private settleContinued = false;
   private wakes = 0;
@@ -318,6 +319,29 @@ export class Engine {
     return s as Connected;
   }
 
+  /** 等工具所指的主机连上；超时返回 undefined。 */
+  private async waitConnected(host: string): Promise<Connected | undefined> {
+    const remote = this.host.remote as Remote;
+    const ok = () => {
+      const c = this.connected();
+      return c && c.host === host ? c : undefined;
+    };
+    if (ok()) return ok();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => done(undefined), SELECTED_WAIT_MS);
+      timer.unref?.();
+      const off = remote.onChange((s) => {
+        if (s.connected ? s.host === host : s.selected === host) return void (s.connected && done(ok()));
+        done(undefined); // 改连了别的主机或断开：不再等
+      });
+      const done = (c: Connected | undefined) => {
+        clearTimeout(timer);
+        off();
+        resolve(c);
+      };
+    });
+  }
+
   private site(host: string): RemoteSite {
     let site = this.sites.get(host);
     if (!site) {
@@ -340,10 +364,11 @@ export class Engine {
     this.remoteScopes.set(project.worktreeKey, scope);
     this.loadScope(scope);
     this.prepareRemote(scope);
+    if (this.local) this.armTimers(scope);
     return scope;
   }
 
-  /** 新的远端作用域：后台记下现有文件的指纹；有远端不执行的规则时通知一次。 */
+  /** 新的远端作用域：后台记下现有文件的指纹。 */
   private prepareRemote(scope: Scope): void {
     const globs = this.editGlobs(scope);
     if (globs.length > 0) {
@@ -351,16 +376,6 @@ export class Engine {
         const hashes = await scope.site.hashGlobs(scope.project, globs);
         for (const [rel, h] of Object.entries(hashes)) if (!scope.seen.has(rel)) scope.seen.set(rel, h);
       })().catch(() => {});
-    }
-    for (const a of scope.active.values()) {
-      for (const r of a.ruleSet.rules) {
-        const why = remoteUnsupported(r);
-        if (!why) continue;
-        const k = `${scope.project.worktreeKey}#${a.ruleSet.name}/${r.id}`;
-        if (this.notifiedOnce.has(k)) continue;
-        this.notifiedOnce.add(k);
-        this.tellUser(`规则 ${ruleKey(a.ruleSet.name, r.id)} 在远端不执行`, `${where(scope)}\n${why}`, "info");
-      }
     }
   }
 
@@ -434,7 +449,16 @@ export class Engine {
     if (this.probing && (EDIT_TOOLS.has(toolName) || SHELL_TOOLS.has(toolName))) {
       await Promise.race([this.probing, new Promise((r) => setTimeout(r, 50).unref())]);
     }
-    const conn = this.connected();
+    let conn = this.connected();
+    // 工具仍指向一台正在连接、重连的主机：这次调用会在那台主机执行，等它连上再按远端检查，不当作本机操作
+    const selected = this.host.remote?.available ? this.host.remote.state().selected : undefined;
+    if (!conn && selected && (EDIT_TOOLS.has(toolName) || SHELL_TOOLS.has(toolName)) && this.hostHasRecords(selected)) {
+      conn = await this.waitConnected(selected);
+      if (!conn) {
+        if (callId) this.remoteCalls.add(callId);
+        return this.cannotCheck(`在远端 ${selected} 上${EDIT_TOOLS.has(toolName) ? "编辑" : "运行命令"}`, `远端 ${selected} 正在连接或重连，${Math.round(SELECTED_WAIT_MS / 1000)} 秒内没有连上`);
+      }
+    }
     if (conn && (EDIT_TOOLS.has(toolName) || SHELL_TOOLS.has(toolName))) {
       if (callId) this.remoteCalls.add(callId);
       if (!this.hostHasRecords(conn.host)) return undefined;
@@ -797,7 +821,7 @@ export class Engine {
       if (changed && changed.changed.length === 0) continue;
       const extra = changed ? { files: changed.changed } : {};
       if (f.rule.do.type === "agent") {
-        if (!scope.project.host) this.startReview(f, "hook");
+        this.startReview(f, "hook");
         continue;
       }
       if (f.rule.do.background) {
@@ -929,10 +953,16 @@ export class Engine {
     this.tellUser("后台检查的结果（已达唤醒上限，未唤醒 agent）", text.replace(`${tag} `, ""), "warning");
   }
 
-  /** 启动一次独立审查（只在本机项目）。返回给发起者的状态。 */
+  /** 审查所在的位置：本机项目目录，或远端项目（prompt 与 output 在远端，审查者读本机镜像） */
+  private reviewIO(f: Found): ReviewIO {
+    const output = (f.rule.do as AgentDo).output;
+    const site = f.scope.site;
+    return site instanceof RemoteSite ? site.reviewIO(f.scope.project, output, f.active) : localReviewIO(f.scope.project.root, output);
+  }
+
+  /** 启动一次独立审查。返回给发起者的状态。 */
   startReview(f: Found, initiator: Initiator): "started" | "running" {
     const project = f.scope.project;
-    if (project.host) return "running";
     if (this.tasks.isRunning(f.key) || this.store.reviewLockHolder(project.worktreeKey)) return "running";
     const info = this.tasks.start(f.key, "review", initiator, async (signal, task) => {
       const owner = `${f.key}#${task.id}`;
@@ -949,6 +979,7 @@ export class Engine {
           reviewer: this.reviewer,
           label: f.key,
           saveDir: this.store.reviewsDir(project.worktreeKey),
+          io: this.reviewIO(f),
         });
         this.record(f, initiator, res.status, res.message, Date.now() - start);
         if (!this.disposed) this.deliverReview(f, initiator, res);
@@ -976,13 +1007,13 @@ export class Engine {
   async agentRunReview(name: string, id: string, signal?: AbortSignal): Promise<string> {
     if (this.isChild) return "子 agent 不能发起审查，由主 agent 发起。";
     const conn = this.connected();
+    let scope = this.local;
     if (conn) {
-      const { scope, error } = await this.cwdScope();
-      if (scope?.active.has(name) || (error && this.hostHasRecords(conn.host))) {
-        return `远端项目暂不支持独立审查：审查者在本地运行，读不到远端 ${conn.host} 上的文件。${error ? `（${error}）` : ""}请告诉用户。`;
-      }
+      const r = await this.cwdScope();
+      if (r.scope?.active.has(name)) scope = r.scope;
+      else if (r.error && this.hostHasRecords(conn.host)) return `没有开始：求不出远端 ${conn.host} 上的项目（${r.error}）。这不是你的代码的问题，请告诉用户。`;
     }
-    const f = this.find(this.local, name, id);
+    const f = this.find(scope, name, id);
     if (typeof f === "string") return f;
     if (f.rule.do.type !== "agent" || f.rule.when.event !== "manual") {
       return `规则 ${f.key} 不是可由 agent 发起的审查（需要 event = "manual" 且 type = "agent"）。`;
@@ -994,7 +1025,7 @@ export class Engine {
     if (this.agentReviews >= MAX_AGENT_REVIEWS) {
       return `已达上限：用户这次输入后你已发起 ${MAX_AGENT_REVIEWS} 次审查。请把情况告诉用户，由用户决定。`;
     }
-    const check = await checkStillValid(f.rule.do, this.vars(f), signal ?? new AbortController().signal);
+    const check = await checkStillValid(f.rule.do, this.vars(f), signal ?? new AbortController().signal, this.reviewIO(f));
     if (check.error) {
       this.reportRuleError(f.key, { verdict: "error", output: check.error, code: null, timedOut: false, durationMs: 0 });
       return `没有开始：规则 ${f.key} 的 prompt 命令出错，已告诉用户。这不是你的代码的问题。`;
@@ -1078,8 +1109,7 @@ export class Engine {
     lines.push(`■ ${record.name}：${status}`, `  来源：${record.source}`);
     if (!a) return;
     for (const r of a.ruleSet.rules) {
-      const unsupported = scope.project.host ? remoteUnsupported(r) : undefined;
-      lines.push(`  - ${r.id}：${r.when.event} → ${r.do.type}${r.do.type === "script" && r.do.background ? "（后台）" : ""}${unsupported ? "（远端不执行）" : ""}`);
+      lines.push(`  - ${r.id}：${r.when.event} → ${r.do.type}${r.do.type === "script" && r.do.background ? "（后台）" : ""}`);
     }
     const p = a.ruleSet.protect;
     if (p.deny.length) lines.push(`  不能编辑：${p.deny.join("、")}`);
@@ -1143,7 +1173,6 @@ export class Engine {
     if (f.rule.when.event !== "manual") return `规则 ${f.key} 不是 manual 规则，不能手动运行`;
     if (f.rule.do.type === "agent") {
       if (after) return `规则 ${f.key} 是独立审查，不能经请求运行`;
-      if (f.scope.project.host) return "远端项目暂不支持独立审查：审查者在本地运行，读不到远端文件。";
       const state = this.startReview(f, "user");
       this.host.notify(state === "started" ? `审查 ${f.key} 已在后台开始，完成后通知你。` : "本 worktree 已有一个审查在运行。", "info");
       return undefined;
@@ -1381,7 +1410,12 @@ export class Engine {
   }
 
   private summary(rs: RuleSet): string {
-    return `规则集 ${rs.name}，${rs.rules.length} 条规则（${rs.rules.map((r) => r.id).join("、")}）。`;
+    const parts: string[] = [];
+    if (rs.rules.length) parts.push(`${rs.rules.length} 条规则（${rs.rules.map((r) => r.id).join("、")}）`);
+    const { deny, ask } = rs.protect;
+    if (deny.length) parts.push(`禁止 agent 编辑 ${deny.join("、")}`);
+    if (ask.length) parts.push(`编辑 ${ask.join("、")} 前先问用户`);
+    return `规则集 ${rs.name}，${parts.length ? parts.join("；") : "没有规则也没有保护"}。`;
   }
 
   private restartRules(): void {
@@ -1435,11 +1469,18 @@ export class Engine {
     }
   }
 
-  // ── timer（只在本机项目） ───────────────────────────────────────────────────
+  // ── timer ───────────────────────────────────────────────────────────────────
 
+  /** 本机项目与已知的远端项目各自的定时规则。远端项目的在到点时没有连上就跳过，不排队。 */
   private startTimers(): void {
     if (this.isChild || this.disposed || !this.local) return;
-    for (const f of this.rules(this.local, "timer")) {
+    this.armTimers(this.local);
+    for (const scope of this.remoteScopes.values()) this.armTimers(scope);
+  }
+
+  private armTimers(scope: Scope): void {
+    if (this.isChild || this.disposed) return;
+    for (const f of this.rules(scope, "timer")) {
       const when = f.rule.when;
       if (when.event !== "timer") continue;
       if (when.everyMs) {
@@ -1467,6 +1508,11 @@ export class Engine {
     if (this.disposed) return;
     const when = f.rule.when;
     if (when.event !== "timer") return;
+    const host = f.scope.project.host;
+    if (host && this.connected()?.host !== host) {
+      this.record(f, "timer", "skipped", `远端 ${host} 此刻没有连接，这次没有运行`);
+      return;
+    }
     const scope = when.changed ? await this.changedSincePassFresh(f.scope, f.key, when.changed) : undefined;
     if (scope && scope.changed.length === 0) return;
     if (f.rule.do.type === "agent") {
@@ -1544,8 +1590,6 @@ export class Engine {
     for (const active of scope.active.values()) {
       for (const rule of active.ruleSet.rules) {
         if (rule.when.event !== event) continue;
-        // 远端不执行的规则（审查、定时）不参与匹配
-        if (scope.project.host && remoteUnsupported(rule)) continue;
         yield { scope, active, rule, key: scopeKey(scope, active.ruleSet.name, rule.id) };
       }
     }
@@ -1654,12 +1698,6 @@ export class Engine {
   }
 }
 
-/** 规则在远端项目中不执行的原因；能执行时 undefined */
-function remoteUnsupported(r: Rule): string | undefined {
-  if (r.do.type === "agent") return "独立审查的审查者在本地运行，读不到远端文件，远端项目暂不支持。";
-  if (r.when.event === "timer") return "定时规则只在本机项目中运行。";
-  return undefined;
-}
 
 function sameArgs(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);

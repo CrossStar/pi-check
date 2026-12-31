@@ -21,8 +21,58 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, w
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { type Reviewer, type ReviewerReply, type ReviewerRequest } from "./reviewer.ts";
-import { execArgv, substitute, type Vars } from "./runner.ts";
+import { execArgv, type ExecResult, substitute, type Vars } from "./runner.ts";
 import type { AgentDo } from "./types.ts";
+
+/**
+ * 审查所在的位置：prompt 命令在哪里运行、output 写在哪里、审查者在哪个目录读文件。
+ * 本机项目就是项目目录；远端项目的 prompt 命令与 output 在远端，审查者读本机的只读镜像（src/remote.ts）。
+ */
+export interface ReviewIO {
+  /** 运行 prompt 命令（参数已替换变量），cwd 是项目根目录。reply 不为空时写进临时文件，经 PI_CHECK_REVIEW_REPLY 传给命令。 */
+  exec(argv: readonly string[], opts: { timeoutMs: number; signal: AbortSignal; reply?: string }): Promise<ExecResult>;
+  /** 读任务文件（prompt 是文件时），路径相对项目根目录 */
+  readTask(rel: string): Promise<string>;
+  readOutput(): Promise<Buffer | undefined>;
+  /** 原子写入 output */
+  writeOutput(data: string | Buffer): Promise<void>;
+  removeOutput(): Promise<void>;
+  /** 审查者读文件的目录；cleanup 在审查结束后调用。note 写进结果说明。 */
+  reviewerDir(signal: AbortSignal): Promise<{ cwd: string; cleanup(): Promise<void>; note?: string }>;
+}
+
+/** 本机项目：直接在项目目录中运行与读写 */
+export function localReviewIO(project: string, output: string): ReviewIO {
+  const abs = resolve(project, output);
+  return {
+    async exec(argv, opts) {
+      if (opts.reply === undefined) return execArgv(argv, { cwd: project, timeoutMs: opts.timeoutMs, signal: opts.signal });
+      const dir = mkdtempSync(join(tmpdir(), "pi-check-reply-"));
+      const file = join(dir, "reply.md");
+      try {
+        writeFileSync(file, opts.reply);
+        return await execArgv(argv, { cwd: project, timeoutMs: opts.timeoutMs, signal: opts.signal, env: { [REPLY_ENV]: file } });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    async readTask(rel) {
+      return readFileSync(resolve(project, rel), "utf8");
+    },
+    async readOutput() {
+      return existsSync(abs) ? readFileSync(abs) : undefined;
+    },
+    async writeOutput(data) {
+      writeAtomic(abs, data);
+    },
+    async removeOutput() {
+      rmSync(abs, { force: true });
+    },
+    async reviewerDir() {
+      return { cwd: project, cleanup: async () => {} };
+    },
+  };
+}
 
 export type ReviewStatus = "written" | "valid" | "stale" | "bad-format" | "error" | "aborted";
 
@@ -70,20 +120,20 @@ export const REPAIR_INSTRUCTION =
 
 type Task = { kind: "valid"; text: string } | { kind: "review"; text: string } | { kind: "error"; text: string };
 
-async function runPrompt(action: AgentDo & { prompt: string[] }, vars: Vars, signal: AbortSignal, env?: Record<string, string>) {
-  return execArgv(substitute(action.prompt, vars), { cwd: vars.project, timeoutMs: PROMPT_TIMEOUT_MS, signal, ...(env ? { env } : {}) });
+async function runPrompt(io: ReviewIO, action: AgentDo & { prompt: string[] }, vars: Vars, signal: AbortSignal, reply?: string) {
+  return io.exec(substitute(action.prompt, vars), { timeoutMs: PROMPT_TIMEOUT_MS, signal, ...(reply !== undefined ? { reply } : {}) });
 }
 
-async function prepareTask(action: AgentDo, vars: Vars, signal: AbortSignal): Promise<Task> {
+async function prepareTask(io: ReviewIO, action: AgentDo, vars: Vars, signal: AbortSignal): Promise<Task> {
   if (typeof action.prompt === "string") {
-    const path = resolve(vars.project, substitute([action.prompt], vars)[0] as string);
+    const rel = substitute([action.prompt], vars)[0] as string;
     try {
-      return { kind: "review", text: readFileSync(path, "utf8") };
+      return { kind: "review", text: await io.readTask(rel) };
     } catch (error) {
-      return { kind: "error", text: `读不了任务文件 ${path}：${(error as Error).message}` };
+      return { kind: "error", text: `读不了任务文件 ${rel}：${(error as Error).message}` };
     }
   }
-  const r = await runPrompt(action as AgentDo & { prompt: string[] }, vars, signal);
+  const r = await runPrompt(io, action as AgentDo & { prompt: string[] }, vars, signal);
   if (r.aborted) return { kind: "error", text: "已停止" };
   if (r.code === 0 && !r.timedOut) return { kind: "valid", text: r.stdout.trim() };
   if (r.code === 3 && !r.timedOut) return { kind: "review", text: r.stdout };
@@ -96,9 +146,10 @@ export async function checkStillValid(
   action: AgentDo,
   vars: Vars,
   signal: AbortSignal,
+  io: ReviewIO = localReviewIO(vars.project, action.output),
 ): Promise<{ valid: boolean; error?: string; summary: string }> {
   if (typeof action.prompt === "string") return { valid: false, summary: "" };
-  const t = await prepareTask(action, vars, signal);
+  const t = await prepareTask(io, action, vars, signal);
   if (t.kind === "error") return { valid: false, error: t.text, summary: "" };
   return { valid: t.kind === "valid", summary: t.text };
 }
@@ -112,6 +163,8 @@ export interface ReviewOptions {
   label: string;
   /** 没有写入 output 时保存原始回复的目录（pi-check 的存储目录中，不在项目里） */
   saveDir: string;
+  /** 审查所在的位置；省略时是本机项目目录 */
+  io?: ReviewIO;
 }
 
 type Finalized =
@@ -131,16 +184,8 @@ function writeAtomic(path: string, data: string | Buffer): void {
 }
 
 /** 第 4 步（prompt 是命令）：由程序生成 output，写入后再确认一次。 */
-async function finalize(action: AgentDo & { prompt: string[] }, vars: Vars, output: string, reply: string, signal: AbortSignal): Promise<Finalized> {
-  const dir = mkdtempSync(join(tmpdir(), "pi-check-reply-"));
-  const replyFile = join(dir, "reply.md");
-  let r: Awaited<ReturnType<typeof execArgv>>;
-  try {
-    writeFileSync(replyFile, `${reply}\n`);
-    r = await runPrompt(action, vars, signal, { [REPLY_ENV]: replyFile });
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+async function finalize(io: ReviewIO, action: AgentDo & { prompt: string[] }, vars: Vars, output: string, reply: string, signal: AbortSignal): Promise<Finalized> {
+  const r = await runPrompt(io, action, vars, signal, `${reply}\n`);
   if (r.aborted || signal.aborted) return { kind: "aborted" };
   if (r.code === 3 && !r.timedOut) return { kind: "missing", explanation: r.stdout.trim() };
   if (r.code !== 0 || r.timedOut) {
@@ -149,12 +194,12 @@ async function finalize(action: AgentDo & { prompt: string[] }, vars: Vars, outp
   }
   if (!r.stdout.trim()) return { kind: "error", message: "prompt 命令生成审查文件时退出码为 0，但没有输出内容。" };
 
-  const old = existsSync(output) ? readFileSync(output) : undefined;
-  writeAtomic(output, r.stdout.endsWith("\n") ? r.stdout : `${r.stdout}\n`);
-  const check = await prepareTask(action, vars, new AbortController().signal);
+  const old = await io.readOutput();
+  await io.writeOutput(r.stdout.endsWith("\n") ? r.stdout : `${r.stdout}\n`);
+  const check = await prepareTask(io, action, vars, new AbortController().signal);
   if (check.kind === "valid") return { kind: "written" };
-  if (old === undefined) rmSync(output, { force: true });
-  else writeAtomic(output, old);
+  if (old === undefined) await io.removeOutput();
+  else await io.writeOutput(old);
   const why = check.kind === "review" ? "写入后 prompt 命令仍认为需要审查" : check.text;
   return { kind: "error", message: `prompt 命令生成的文件没有通过它自己的确认（${why}），已恢复 ${basename(output)} 的旧内容。` };
 }
@@ -176,23 +221,42 @@ function reviewerFailure(reply: Extract<ReviewerReply, { ok: false }>, timeoutMs
 }
 
 export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
+  const { action, vars, signal } = opts;
+  const io = opts.io ?? localReviewIO(vars.project, action.output);
+
+  // 1. 准备任务
+  const task = await prepareTask(io, action, vars, signal);
+  if (signal.aborted) return ABORTED;
+  if (task.kind === "error") return { status: "error", message: task.text };
+  if (task.kind === "valid") return { status: "valid", message: `现有审查仍然有效。${task.text ? `\n${task.text}` : ""}` };
+
+  let dir: Awaited<ReturnType<ReviewIO["reviewerDir"]>>;
+  try {
+    dir = await io.reviewerDir(signal);
+  } catch (error) {
+    if (signal.aborted) return ABORTED;
+    return { status: "error", message: `准备审查者读文件的目录失败：${(error as Error).message}` };
+  }
+  try {
+    const res = await review(opts, io, task.text, dir.cwd);
+    return dir.note && res.status === "written" ? { ...res, message: `${res.message}\n${dir.note}` } : res;
+  } finally {
+    await dir.cleanup().catch(() => {});
+  }
+}
+
+async function review(opts: ReviewOptions, io: ReviewIO, taskText: string, cwd: string): Promise<ReviewResult> {
   const { action, vars, signal, reviewer } = opts;
   const startedAt = new Date();
-  const output = resolve(vars.project, action.output);
+  const task = { text: taskText };
   const base: Omit<ReviewerRequest, "task" | "instruction"> = {
     tools: action.tools,
     ...(action.model ? { model: action.model } : {}),
     timeoutMs: action.timeoutMs,
     signal,
-    cwd: vars.project,
+    cwd,
     label: opts.label,
   };
-
-  // 1. 准备任务
-  const task = await prepareTask(action, vars, signal);
-  if (signal.aborted) return ABORTED;
-  if (task.kind === "error") return { status: "error", message: task.text };
-  if (task.kind === "valid") return { status: "valid", message: `现有审查仍然有效。${task.text ? `\n${task.text}` : ""}` };
 
   // 2. 审查者执行
   const first = await reviewer.run({ ...base, task: task.text, instruction: reviewInstruction(action.output) });
@@ -202,7 +266,7 @@ export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
 
   // prompt 是任务文件：原样写入
   if (!Array.isArray(action.prompt)) {
-    writeAtomic(output, `${first.text}\n`);
+    await io.writeOutput(`${first.text}\n`);
     return { status: "written", message: `审查完成，意见已写入 ${action.output}（审查开始于 ${startedAt.toLocaleString()}，之后的改动不在审查范围内）。${by}` };
   }
   const command = action as AgentDo & { prompt: string[] };
@@ -210,7 +274,7 @@ export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
   let reply = first.text;
   for (let repairs = 0; ; repairs++) {
     // 3. 核对
-    const again = await prepareTask(command, vars, signal);
+    const again = await prepareTask(io, command, vars, signal);
     if (signal.aborted) return ABORTED;
     if (again.kind !== "review" || again.text !== task.text) {
       const saved = saveReply(opts.saveDir, opts.label, reply, "审查期间所查内容改过");
@@ -218,7 +282,7 @@ export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
     }
 
     // 4. 生成并写入
-    const fin = await finalize(command, vars, output, reply, signal);
+    const fin = await finalize(io, command, vars, action.output, reply, signal);
     if (fin.kind === "aborted") return ABORTED;
     if (fin.kind === "written") {
       const note = repairs > 0 ? "（回复经审查者整理过一次格式）" : "";
@@ -232,7 +296,7 @@ export async function runReview(opts: ReviewOptions): Promise<ReviewResult> {
       const saved = saveReply(opts.saveDir, opts.label, reply, fin.explanation);
       return {
         status: "bad-format",
-        message: `审查意见没有写入：整理后的回复仍缺少必需内容（${fin.explanation.split("\n")[0] || "程序没有说明"}）。${basename(output)} 保持旧内容；审查者的回复已保存到 ${saved}。${by}`,
+        message: `审查意见没有写入：整理后的回复仍缺少必需内容（${fin.explanation.split("\n")[0] || "程序没有说明"}）。${basename(action.output)} 保持旧内容；审查者的回复已保存到 ${saved}。${by}`,
         saved,
       };
     }

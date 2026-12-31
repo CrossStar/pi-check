@@ -82,7 +82,7 @@
 - pi-ssh 的三处细节：未连接时 exec 回复 `not connected` → 规则没有执行并告诉 agent；cwd 进不去时 `exitCode 1` 且没有标记 → 「规则程序没能运行」并附 stderr；卸载时广播 `{connected:false}` → 按断开处理。
 - 探测：pi-ssh 可能比 pi-check 晚注册，所以会话开始与每次用户输入（还没找到提供者时）各 ping 一次；tool_call 最多等探测 50 ms。另外 `remote:state` 广播本身就表示有提供者。
 - 远端工具的 tool_call 用 toolCallId 记下「执行前已按远端检查」；结果带 sshHost 但执行前没按远端检查（当时不知道连上了）、且该文件有保护或 tool_call 规则时，告诉 agent 请用户核对。
-- 远端不执行：timer（本机定时器不跟踪远端作用域）、type = agent（审查者在本地）。`/check` 中注明，第一次遇到时通知一次。
+- 远端也执行 timer（到点时没连上就跳过）与独立审查（审查者读本机只读镜像，见 README）。
 
 时延（moon 登录节点，经系统 ssh 每次新建连接测，含握手；pi-ssh 复用连接，会更快）：
 - 求项目根目录 1 次 exec，约 0.3 s；按目录缓存。
@@ -116,4 +116,13 @@
 - 远端 protect.deny：写 experiments/main/result.json 被拦下，提示「（远端 moon）受规则集 guard 保护」。
 - 本机 check_request：agent 请求 approve 后继续；状态栏「待你决定 1」；/check requests 中 e 改参数（中文输入正常）后运行，结果回告并唤醒 agent。
 - 已知小问题：只有 protect、没有规则的规则集，确认后显示「0 条规则」，agent 误以为没有作用。
+
+## 去掉远端限制
+
+- 独立审查支持远端：`review.ts` 抽出 `ReviewIO`（prompt 在哪运行、output 在哪读写、审查者在哪读文件）。本机实现即原来的行为；`RemoteReviewIO` 在远端运行 prompt（回复经 stdin 写进远端临时文件）、原子写回 output，审查者读远端项目的本机镜像（跳过 >1 MB 文件，压缩后上限 64 MB，按 700 KB 分块取回，避开提供者 1 MB 的输出上限）。prompt 在 {here} 中，运行前先确认快照在远端。
+- timer 支持远端：每个远端作用域建立时各自布置定时器，到点时没连上就跳过。
+- 竞态：pi-ssh 的 state 在未连接时带 `selected`（工具仍指向的主机）。pi-check 的 tool_call 遇到 selected 时等它连上（最多 20 秒）再按远端检查，不再把这类调用当作本机操作。pi-ssh 同时调整 `disconnect()` 的顺序，避免广播出「idle 但仍 selected」的中间状态。
+- 只有保护、没有规则的规则集，确认结果写明保护内容，不再显示「0 条规则」。
+- 删掉 `remoteUnsupported` 与「远端不执行」的通知与标注。
+- 端到端（真实 pi + pi-ssh + pi-subagents，moon）：远端项目 check_run audit → 审查者 pi-subagents 读本机镜像（1 个文件，跳过 3 MB 的 weights.bin）→ moon 上的 review/audit.md 首行是程序生成的指纹。镜像目录审查后已删除。
 

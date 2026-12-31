@@ -14,10 +14,14 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { posix } from "node:path";
 import { globsToERE } from "./glob.ts";
-import { combineHashes, type Site, type SiteRun } from "./site.ts";
+import type { Site, SiteRun } from "./site.ts";
 import { digestFolder, excludeTests, listFolder, type Project, diffDigests } from "./project.ts";
 import type { Active, CopyState } from "./registry.ts";
-import { batchFiles, substitute, type RunResult, type Verdict } from "./runner.ts";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ReviewIO } from "./review.ts";
+import { batchFiles, type ExecResult, substitute, type RunResult, type Verdict } from "./runner.ts";
 import { type EventBus, rpc } from "./rpc.ts";
 import type { RuleSetRecord, Store } from "./store.ts";
 
@@ -34,6 +38,8 @@ export interface RemoteState {
   connected: boolean;
   host?: string;
   cwd?: string;
+  /** 未连接时：工具仍指向的主机（连接中、重连中、离线）。这时调用的工具会等它，不在本机执行。 */
+  selected?: string;
 }
 
 export interface ExecParams {
@@ -149,7 +155,7 @@ export class EventRemote implements Remote {
 
 function normalizeState(d: unknown): RemoteState {
   const s = (d ?? {}) as Partial<RemoteState>;
-  if (!s.connected || typeof s.host !== "string") return { connected: false };
+  if (!s.connected || typeof s.host !== "string") return typeof s.selected === "string" && s.selected ? { connected: false, selected: s.selected } : { connected: false };
   return { connected: true, host: s.host, ...(typeof s.cwd === "string" ? { cwd: s.cwd } : {}) };
 }
 
@@ -425,6 +431,19 @@ export class RemoteSite implements Site {
   constructor(host: string, remote: Remote) {
     this.host = host;
     this.remote = remote;
+  }
+
+  /** 在远端执行一段 bash 脚本（经标准输入送达），stdin 另行附在脚本之后的 here-document 中。 */
+  async script(body: string, opts: { cwd?: string; timeoutMs: number; stdin?: string }): Promise<ExecReply> {
+    return this.exec(
+      { command: body, cwd: opts.cwd ?? "/", timeoutMs: opts.timeoutMs, ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}) },
+      opts.timeoutMs + REPLY_GRACE_MS,
+    );
+  }
+
+  /** 远端项目的独立审查：prompt 命令与 output 在远端，审查者读本机的只读镜像 */
+  reviewIO(project: Project, output: string, active: Active): ReviewIO {
+    return new RemoteReviewIO(this, project, output, active);
   }
 
   private async exec(p: ExecParams, waitMs: number): Promise<ExecReply> {
@@ -748,4 +767,142 @@ function combineRemote(
     return { verdict: "error", output: outputs.filter(Boolean).join("\n"), code: null, timedOut: false, durationMs, notRun: why };
   }
   return { verdict, output: outputs.filter(Boolean).join("\n"), code, timedOut: false, durationMs };
+}
+
+// ── 远端项目的独立审查 ──────────────────────────────────────────────────────
+
+/** 镜像中跳过的单个文件大小（字节）：数据、权重、日志不是审查对象 */
+export const MIRROR_FILE_LIMIT = 1024 * 1024;
+/** 镜像总大小上限（压缩后，字节） */
+export const MIRROR_TOTAL_LIMIT = 64 * 1024 * 1024;
+/** 每次取回的字节数：base64 之后约 0.93 MB，低于提供者每个输出流 1 MB 的上限 */
+const MIRROR_CHUNK = 700_000;
+const MIRROR_MS = 120_000;
+const MIRROR_MARK = "__PI_CHECK_MIRROR__=";
+const OUTPUT_ABSENT = "__PI_CHECK_NO_OUTPUT__";
+
+/** 打包远端项目（git 项目用 git ls-files，否则 find），跳过大文件；输出临时文件路径、大小、文件数与跳过数。 */
+export function mirrorPackScript(root: string, isGit: boolean): string {
+  const list = isGit
+    ? `git -C ${q(root)} ls-files -z -co --exclude-standard`
+    : `find . ${SKIP_FIND} -type f -print0 | sed -z 's|^\\./||'`;
+  return [
+    `cd -- ${q(root)} || exit 1`,
+    `t=$(mktemp) || exit 1; l=$(mktemp) || exit 1`,
+    // 只要存在、不超过上限的普通文件
+    `${list} | while IFS= read -r -d '' f; do [ -f "$f" ] && [ ! -L "$f" ] || continue; s=$(stat -c %s -- "$f" 2>/dev/null) || continue; if [ "$s" -le ${MIRROR_FILE_LIMIT} ]; then printf '%s\\0' "$f" >>"$l"; else echo "skip" >&2; fi; done 2>"$l.skip"`,
+    `tar --null -czf "$t" -T "$l" 2>/dev/null || { rm -f "$t" "$l" "$l.skip"; echo "打包失败" >&2; exit 1; }`,
+    `n=$(tr -cd '\\0' <"$l" | wc -c); k=$(grep -c skip "$l.skip" 2>/dev/null || true)`,
+    `rm -f "$l" "$l.skip"`,
+    `printf '${MIRROR_MARK}%s\\t%s\\t%s\\t%s\\n' "$t" "$(stat -c %s -- "$t")" "$n" "\${k:-0}"`,
+  ].join("\n");
+}
+
+class RemoteReviewIO implements ReviewIO {
+  private readonly site: RemoteSite;
+  private readonly project: Project;
+  private readonly output: string;
+  private readonly active: Active;
+
+  constructor(site: RemoteSite, project: Project, output: string, active: Active) {
+    this.site = site;
+    this.project = project;
+    this.output = posix.resolve(project.root, output);
+    this.active = active;
+  }
+
+  private async run(body: string, timeoutMs: number, stdin?: string): Promise<ExecData> {
+    const r = await this.site.script(body, { cwd: this.project.root, timeoutMs, ...(stdin !== undefined ? { stdin } : {}) });
+    if (!r.ok) throw new RemoteError(r.error);
+    return r.data;
+  }
+
+  async exec(argv: readonly string[], opts: { timeoutMs: number; signal: AbortSignal; reply?: string }): Promise<ExecResult> {
+    // prompt 命令在 {here} 中：用快照时先确认它在远端（与 script 规则相同，缺了就上传）
+    if (!this.active.record.copyToProject) {
+      const up = await this.site.ensureSnapshot(this.active);
+      if (!up.ok) return { code: null, stdout: "", stderr: "", timedOut: false, aborted: false, spawnError: `远端 ${this.site.host}：${up.error}` };
+    }
+    const cmd = argv.map(q).join(" ");
+    const body =
+      opts.reply === undefined
+        ? `${cmd} </dev/null`
+        : // 回复经标准输入送达，写进远端临时文件，用完删掉
+          [`f=$(mktemp) || exit 1`, `cat >"$f"`, `PI_CHECK_REVIEW_REPLY="$f" ${cmd} </dev/null`, `c=$?`, `rm -f "$f"`, `exit $c`].join("\n");
+    const r = await this.site.script(body, { cwd: this.project.root, timeoutMs: opts.timeoutMs, ...(opts.reply !== undefined ? { stdin: opts.reply } : {}) });
+    if (opts.signal.aborted) return { code: null, stdout: "", stderr: "", timedOut: false, aborted: true };
+    if (!r.ok) return { code: null, stdout: "", stderr: "", timedOut: false, aborted: false, spawnError: `远端 ${this.site.host}：${r.error}` };
+    return { code: r.data.exitCode, stdout: r.data.stdout, stderr: r.data.stderr, timedOut: r.data.timedOut, aborted: false };
+  }
+
+  async readTask(rel: string): Promise<string> {
+    const d = await this.run(`cat -- ${q(posix.resolve(this.project.root, rel))}`, RESOLVE_MS);
+    if (d.exitCode !== 0) throw new Error(d.stderr.trim() || `退出码 ${d.exitCode}`);
+    return d.stdout;
+  }
+
+  async readOutput(): Promise<Buffer | undefined> {
+    const f = q(this.output);
+    const d = await this.run(`if [ -f ${f} ]; then base64 -w0 <${f}; else echo ${OUTPUT_ABSENT}; fi`, RESOLVE_MS);
+    if (d.exitCode !== 0) throw new RemoteError(d.stderr.trim() || `读远端 ${this.output} 失败`);
+    if (d.stdout.startsWith(OUTPUT_ABSENT)) return undefined;
+    if (d.truncated) throw new RemoteError(`远端 ${this.output} 太大，读不全`);
+    return Buffer.from(d.stdout.trim(), "base64");
+  }
+
+  async writeOutput(data: string | Buffer): Promise<void> {
+    const f = q(this.output);
+    const tmp = q(`${this.output}.pi-check-tmp`);
+    const body = [`mkdir -p -- ${q(posix.dirname(this.output))} || exit 1`, `base64 -d >${tmp} || { rm -f ${tmp}; exit 1; }`, `mv -f ${tmp} ${f}`].join("\n");
+    const d = await this.run(body, UPLOAD_MS, Buffer.from(data).toString("base64"));
+    if (d.exitCode !== 0) throw new RemoteError(`写入远端 ${this.output} 失败：${d.stderr.trim() || `退出码 ${d.exitCode}`}`);
+  }
+
+  async removeOutput(): Promise<void> {
+    await this.run(`rm -f -- ${q(this.output)}`, RESOLVE_MS);
+  }
+
+  /** 把远端项目（跳过大文件）取回本机临时目录，审查者在其中只读 */
+  async reviewerDir(signal: AbortSignal): Promise<{ cwd: string; cleanup(): Promise<void>; note: string }> {
+    const pack = await this.run(mirrorPackScript(this.project.root, this.project.isGit), MIRROR_MS);
+    const line = pack.stdout.split("\n").find((l) => l.startsWith(MIRROR_MARK));
+    if (pack.exitCode !== 0 || !line) throw new RemoteError(`打包远端项目失败：${pack.stderr.trim() || `退出码 ${pack.exitCode}`}`);
+    const [tmp, sizeText, count, skipped] = line.slice(MIRROR_MARK.length).split("\t") as [string, string, string, string];
+    const size = Number(sizeText);
+    const drop = () => this.run(`rm -f -- ${q(tmp)}`, RESOLVE_MS).catch(() => undefined);
+    if (!(size >= 0) || size > MIRROR_TOTAL_LIMIT) {
+      await drop();
+      throw new RemoteError(`远端项目打包后 ${Math.round(size / 1048576)} MB，超过镜像上限 ${MIRROR_TOTAL_LIMIT / 1048576} MB`);
+    }
+    const parts: Buffer[] = [];
+    try {
+      for (let off = 0; off < size; off += MIRROR_CHUNK) {
+        if (signal.aborted) throw new Error("已停止");
+        const d = await this.run(`tail -c +${off + 1} -- ${q(tmp)} | head -c ${MIRROR_CHUNK} | base64 -w0`, MIRROR_MS);
+        if (d.exitCode !== 0 || d.truncated) throw new RemoteError(`取回远端项目失败：${d.stderr.trim() || `退出码 ${d.exitCode}`}`);
+        parts.push(Buffer.from(d.stdout.trim(), "base64"));
+      }
+    } finally {
+      await drop();
+    }
+    const base = mkdtempSync(join(tmpdir(), "pi-check-mirror-"));
+    const dir = join(base, posix.basename(this.project.root) || "project");
+    mkdirSync(dir);
+    const archive = join(base, "project.tar.gz");
+    writeFileSync(archive, Buffer.concat(parts));
+    try {
+      execFileSync("tar", ["-xzf", archive, "-C", dir]);
+    } catch (error) {
+      rmSync(base, { recursive: true, force: true });
+      throw new Error(`解开远端项目失败：${(error as Error).message}`);
+    } finally {
+      rmSync(archive, { force: true });
+    }
+    const skip = Number(skipped) > 0 ? `，跳过 ${skipped} 个大于 ${MIRROR_FILE_LIMIT / 1048576} MB 的文件` : "";
+    return {
+      cwd: dir,
+      cleanup: async () => rmSync(base, { recursive: true, force: true }),
+      note: `审查者读的是远端 ${this.site.host}:${this.project.root} 的只读副本（${count} 个文件${skip}），审查意见写回远端。`,
+    };
+  }
 }
