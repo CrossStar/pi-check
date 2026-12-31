@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `check_request(name, id, args?, reason)` 工具：agent 请求用户运行一条只能由用户运行的规则（manual + script），立即返回，请求持久保存、同样的请求不重复登记。用户用 `/check requests` 运行、改参数后运行或拒绝（TUI 中与确认规则集相同的列表界面），结果或拒绝理由作为消息送给 agent。状态栏显示「待你决定 N」。`requests` 成为保留字。
+
 - 远端项目：消费 `pi.events` 上的中立协议（`remote:rpc:ping/state/exec` 与广播 `remote:state`，pi-ssh 提供），规则对远端编辑的文件同样生效。项目身份改为「主机 + 远端项目根目录」；保护、tool_call、tool_result、agent_settled、停下时补查、session_start/compact 与 manual 在远端运行；timer 与独立审查暂不支持远端。远端不可用时明确告诉 agent 规则没有执行，不再静默合格。没有提供者时行为不变。
 - 引入「位置」接口（`src/site.ts`），Engine 按作用域（项目 + 位置 + 规则集）运行；跨插件 RPC 抽到 `src/rpc.ts`。
 

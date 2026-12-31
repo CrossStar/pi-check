@@ -7,6 +7,7 @@
  *     state/<worktree>.json     每个 worktree 的检查结果：上次通过时的文件指纹、未完成的后台任务
  *     locks/<worktree>.review   每个 worktree 同时只有一个审查
  *     reviews/<worktree>/       没能写入 output 的审查回复（过期、格式不对、规则程序出错时保存，不丢内容）
+ *     requests/<worktree>.json  agent 用 check_request 提交、等用户决定的请求（远端项目用远端的 worktreeKey）
  */
 
 import { createHash } from "node:crypto";
@@ -48,6 +49,24 @@ export interface WorktreeState {
   passed: Record<string, PassRecord>;
   /** 上次会话结束时还没完成的后台任务 */
   unfinished: { key: string; kind: string; startedAt: string }[];
+}
+
+/** agent 请求用户运行的一条只由用户执行的规则（check_request） */
+export interface CheckRequest {
+  id: string;
+  name: string;
+  ruleId: string;
+  args: string[];
+  /** 给用户看的理由；重复提交时更新 */
+  reason: string;
+  createdAt: string;
+  updatedAt: string;
+  worktreeKey: string;
+}
+
+export interface RequestsFile {
+  version: 1;
+  requests: CheckRequest[];
 }
 
 export function hashKey(text: string): string {
@@ -134,6 +153,24 @@ export class Store {
     fn(s);
     writeJsonAtomic(this.statePath(worktreeKey), s);
     return s;
+  }
+
+  requestsPath(worktreeKey: string): string {
+    return join(this.root, "requests", `${hashKey(worktreeKey)}.json`);
+  }
+
+  /** 尚未处理的请求 */
+  readRequests(worktreeKey: string): CheckRequest[] {
+    const f = readJson<RequestsFile>(this.requestsPath(worktreeKey), { version: 1, requests: [] });
+    return Array.isArray(f.requests) ? f.requests : [];
+  }
+
+  /** 读-改-写请求列表。 */
+  updateRequests<T>(worktreeKey: string, fn: (list: CheckRequest[]) => T): T {
+    const list = this.readRequests(worktreeKey);
+    const out = fn(list);
+    writeJsonAtomic(this.requestsPath(worktreeKey), { version: 1, requests: list } satisfies RequestsFile);
+    return out;
   }
 
   /** 没能写入 output 的审查回复存放在这里 */

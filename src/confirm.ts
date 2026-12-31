@@ -100,7 +100,7 @@ export function ruleSummary(r: Rule): string {
   return r.do.type === "script" ? r.do.run.join(" ") : `独立审查，意见写入 ${r.do.output}`;
 }
 
-function ruleBody(r: Rule): string {
+export function ruleBody(r: Rule): string {
   const lines: string[] = [];
   lines.push(`时机：${describeWhen(r)}`);
   if (r.do.type === "script") {
@@ -164,4 +164,79 @@ function protectBody(rs: RuleSet): string {
 
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// ── check_request：等用户决定的请求 ─────────────────────────────────────────
+
+export interface RequestItem {
+  name: string;
+  ruleId: string;
+  args: readonly string[];
+  reason: string;
+  createdAt: string;
+  updatedAt: string;
+  /** 项目（远端时含主机） */
+  where: string;
+  remote: boolean;
+  /** 规则；规则集已移除或规则不存在时 undefined */
+  rule?: Rule;
+}
+
+/** 一条请求对应的完整命令（与用户直接输入的相同） */
+export function requestCommand(name: string, ruleId: string, args: readonly string[]): string {
+  return ["/check", name, ruleId, ...args.map(quoteArg)].join(" ");
+}
+
+/** 与 splitArgs 相反：需要时加引号 */
+export function quoteArg(a: string): string {
+  if (a !== "" && !/[\s"'\\]/.test(a)) return a;
+  return `"${a.replace(/(["\\])/g, "\\$1")}"`;
+}
+
+/** /check requests 的列表界面：每条请求一行，下方是理由、完整命令与规则说明 */
+export function buildRequestsView(items: readonly RequestItem[]): ConfirmView {
+  const sections: ConfirmSection[] = items.map((r) => {
+    const command = requestCommand(r.name, r.ruleId, r.args);
+    const body = [
+      `理由：${r.reason}`,
+      "",
+      `完整命令：${command}`,
+      `项目：${r.where}`,
+      `提交于 ${new Date(r.createdAt).toLocaleString()}${r.updatedAt !== r.createdAt ? `，理由更新于 ${new Date(r.updatedAt).toLocaleString()}` : ""}`,
+      "",
+      r.rule ? `规则 ${r.name}/${r.ruleId}：\n${ruleBody(r.rule)}` : `规则 ${r.name}/${r.ruleId} 已不存在（规则集被移除或改过），运行会失败。`,
+    ].join("\n");
+    return {
+      label: `${r.name} ${r.ruleId}`,
+      when: `${r.remote ? "远端 · " : ""}${age(r.createdAt)}`,
+      summary: r.reason.split("\n")[0] ?? "",
+      body,
+      ...(r.rule ? {} : { attention: true }),
+    };
+  });
+  return {
+    name: "requests",
+    source: "agent 请求你运行只由用户执行的规则",
+    overview: `${items.length} 个待你决定`,
+    sections,
+  };
+}
+
+/** 没有 TUI 时的纯文本列表 */
+export function requestsText(items: readonly RequestItem[]): string {
+  if (items.length === 0) return "没有待你决定的请求。";
+  const out = [`待你决定的请求（${items.length} 个）：`];
+  for (const [i, r] of items.entries()) {
+    out.push("", `${i + 1}. ${requestCommand(r.name, r.ruleId, r.args)}${r.remote ? `（${r.where}）` : ""}`, `   理由：${r.reason}`);
+  }
+  out.push("", "在 TUI 或 RPC 界面中运行 /check requests 处理。");
+  return out.join("\n");
+}
+
+function age(iso: string): string {
+  const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  if (s < 60) return "刚才";
+  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+  return `${Math.floor(s / 86400)} 天前`;
 }

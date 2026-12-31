@@ -402,6 +402,19 @@ describe("远端项目：agent_settled、补查与其他", () => {
     assert.equal(r.host.entries.find((e) => /\/check demo approve/.test(e.title))?.body, `${r.rroot}|D1|批准`);
   });
 
+  it("check_request 在远端项目：按远端 worktreeKey 保存，用户批准后在远端运行", async () => {
+    const r = await remoteSetup(toml("demo", rule("approve", `event = "manual"`, `type = "script"\nrun = ["${NODE}", "-e", "console.log(process.cwd() + '|' + process.argv.slice(1).join('|'))"]`)), {});
+    await registerRemote(r);
+    assert.match(await r.engine.requestRun("demo", "approve", ["D1"], "远端的决定"), /^已提交/);
+    assert.equal(r.store.readRequests(`ssh://moon${r.rroot}`).length, 1);
+    assert.equal(r.store.readRequests(r.engine.project?.worktreeKey ?? "").length, 0);
+    r.host.showRequests = async (view) => (view.sections[0]?.when?.startsWith("远端") ? { action: "run", index: 0 } : { action: "later" });
+    await r.engine.command("requests");
+    const { until } = await import("./helpers.ts");
+    await until(() => r.host.toAgent.some((m) => /用户批准并运行了/.test(m.text)));
+    assert.match(r.host.toAgent.find((m) => /用户批准并运行了/.test(m.text))?.text ?? "", new RegExp(`${r.rroot}\\|D1`));
+  });
+
   it("没有提供者时与原来相同：不发请求，远端字段不出现", async () => {
     const s = setup(toml("demo", lintRule("tool_result")), { "rules/lint.mjs": LINT_JS });
     const events = bus();

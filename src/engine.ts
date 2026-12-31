@@ -10,7 +10,8 @@
 
 import { existsSync } from "node:fs";
 import { join, posix } from "node:path";
-import { buildConfirmView, type ConfirmView } from "./confirm.ts";
+import { randomBytes } from "node:crypto";
+import { buildConfirmView, buildRequestsView, type ConfirmView, quoteArg, type RequestItem, requestCommand, requestsText } from "./confirm.ts";
 import { matchesAny } from "./glob.ts";
 import {
   confirm as confirmRecord,
@@ -31,7 +32,7 @@ import { PiPrintReviewer, type Reviewer } from "./reviewer.ts";
 import { clip, clipAll, PER_RULE_LIMIT, substitute, type RunResult, type Vars } from "./runner.ts";
 import { matchCommands, programWords, splitArgs, splitCommandWords } from "./shell.ts";
 import { combineHashes, LocalSite, type Site, type SiteRun } from "./site.ts";
-import type { RuleSetRecord, Store } from "./store.ts";
+import type { CheckRequest, RuleSetRecord, Store } from "./store.ts";
 import { type Initiator, type TaskInfo, Tasks } from "./tasks.ts";
 import { RESERVED_NAMES, type AgentDo, type EventName, type Rule, type RuleSet, type ScriptDo } from "./types.ts";
 
@@ -60,7 +61,21 @@ export interface Host {
   reviewer?: Reviewer;
   /** 远端提供者（中立协议 remote:rpc:*）；不提供或没有回应时当作没有远端 */
   remote?: Remote;
+  /** 请用户输入一行文字；prefill 是预填的内容。取消时 undefined */
+  input?(title: string, prefill?: string): Promise<string | undefined>;
+  /**
+   * TUI 中的请求列表（与确认规则集相同的界面）：y 运行、e 编辑参数后运行、n 拒绝、Esc 以后再说。
+   * 返回 null 表示当前界面不支持，改用 select 与 input。
+   */
+  showRequests?(view: ConfirmView, args: readonly (readonly string[])[]): Promise<RequestChoice | null>;
 }
+
+/** 用户在请求列表中的决定 */
+export type RequestChoice =
+  | { action: "run"; index: number }
+  | { action: "edit"; index: number; args: string }
+  | { action: "reject"; index: number }
+  | { action: "later" };
 
 export interface UserEntry {
   title: string;
@@ -856,19 +871,22 @@ export class Engine {
     fingerprint: () => Promise<string>,
     passFiles?: Record<string, string>,
     extraArgs?: string[],
+    after?: (res: RunResult | "aborted") => void,
   ): void {
     this.tasks.start(f.key, "script", initiator, async (signal) => {
       const before = await fingerprint().catch(() => "?");
       const res = await this.runScriptRule(f, extra, initiator, signal, extraArgs);
-      if (this.disposed || signal.aborted) return;
-      const after = await fingerprint().catch(() => "?");
-      if (before !== after && before !== "?") {
+      if (this.disposed) return;
+      if (signal.aborted) return after?.("aborted");
+      const now = await fingerprint().catch(() => "?");
+      if (before !== now && before !== "?") {
         this.record(f, initiator, "skipped", "运行期间内容改过，结果作废，自动重跑");
-        this.startBackgroundScript(f, extra, initiator, fingerprint, undefined, extraArgs);
+        this.startBackgroundScript(f, extra, initiator, fingerprint, undefined, extraArgs, after);
         return;
       }
       if (res.verdict === "pass" && passFiles) this.savePass(f.scope, f.key, passFiles);
       this.deliverScript(f, initiator, res);
+      after?.(res);
     });
   }
 
@@ -997,6 +1015,7 @@ export class Engine {
     if (first === "confirm") return void (await this.confirmCommand(second));
     if (first === "remove") return this.removeCommand(second);
     if (first === "stop") return this.stopCommand(second, rest[0]);
+    if (first === "requests" && !second) return this.requestsCommand();
     if (!second) return this.showOverview(first);
     return this.manualCommand(first, second, rest);
   }
@@ -1026,6 +1045,8 @@ export class Engine {
       }
       for (const record of records) await this.describeRecord(scope, record, lines);
     }
+    const requests = this.pendingRequests();
+    if (requests.length) lines.push("", `待你决定的请求：${requests.length} 个，处理：/check requests`);
     const tasks = this.tasks.list();
     if ([...this.active.values()].some((a) => a.ruleSet.rules.some((r) => r.do.type === "agent"))) {
       lines.push("", `审查者：${this.reviewer.describe()}`);
@@ -1107,16 +1128,173 @@ export class Engine {
 
   private async manualCommand(name: string, id: string, args: string[]): Promise<void> {
     if (this.isChild) return;
-    const f = this.find(await this.commandScope(name), name, id);
-    if (typeof f === "string") return this.host.notify(f, "warning");
-    if (f.rule.when.event !== "manual") return this.host.notify(`规则 ${f.key} 不是 manual 规则，不能手动运行`, "warning");
+    const scope = await this.commandScope(name);
+    const err = this.runManual(scope, name, id, args);
+    if (err) this.host.notify(err, "warning");
+  }
+
+  /**
+   * 运行 manual 规则：/check <name> <id> [参数] 与用户批准的 check_request 都走这里。
+   * after：规则程序结束（或被停止）后调用，用于把结果回告 agent。返回错误时没有运行。
+   */
+  private runManual(scope: Scope | undefined, name: string, id: string, args: string[], after?: (res: RunResult | "aborted") => void): string | undefined {
+    const f = this.find(scope, name, id);
+    if (typeof f === "string") return f;
+    if (f.rule.when.event !== "manual") return `规则 ${f.key} 不是 manual 规则，不能手动运行`;
     if (f.rule.do.type === "agent") {
-      if (f.scope.project.host) return this.host.notify("远端项目暂不支持独立审查：审查者在本地运行，读不到远端文件。", "warning");
+      if (after) return `规则 ${f.key} 是独立审查，不能经请求运行`;
+      if (f.scope.project.host) return "远端项目暂不支持独立审查：审查者在本地运行，读不到远端文件。";
       const state = this.startReview(f, "user");
       this.host.notify(state === "started" ? `审查 ${f.key} 已在后台开始，完成后通知你。` : "本 worktree 已有一个审查在运行。", "info");
+      return undefined;
+    }
+    this.startBackgroundScript(f, {}, "user", () => Promise.resolve(""), undefined, args, after);
+    return undefined;
+  }
+
+  // ── check_request：agent 请求用户运行只由用户执行的规则 ────────────────────
+
+  /**
+   * agent 提交请求：校验后登记，立即返回，不弹出对话框。规则必须是 manual + script
+   * （与 userOnlyCommand 的依据相同：这类规则 agent 不能自己运行）。
+   */
+  async requestRun(name: string, id: string, args: readonly string[], reason: string): Promise<string> {
+    if (this.isChild) return "已拒绝：子 agent 不能提交请求，由主 agent 提交。";
+    if (!reason.trim()) return "已拒绝：reason 不能为空，写明为什么需要用户运行这条规则。";
+    const scope = await this.commandScope(name);
+    const f = this.find(scope, name, id);
+    if (typeof f === "string") return `已拒绝：${f}。`;
+    if (f.rule.when.event !== "manual") return `已拒绝：规则 ${f.key} 的时机是 ${f.rule.when.event}，不是 manual，不能请求用户运行。`;
+    if (f.rule.do.type !== "script") {
+      return `已拒绝：规则 ${f.key} 是独立审查（type = "agent"），不是只能由用户运行的规则；需要时用 check_run 发起。`;
+    }
+    const worktreeKey = f.scope.project.worktreeKey;
+    const now = new Date().toISOString();
+    const result = this.store.updateRequests(worktreeKey, (list) => {
+      const same = list.find((r) => r.name === name && r.ruleId === id && sameArgs(r.args, args));
+      if (same) {
+        same.reason = reason;
+        same.updatedAt = now;
+        return { req: same, dup: true };
+      }
+      const req: CheckRequest = { id: randomBytes(4).toString("hex"), name, ruleId: id, args: [...args], reason, createdAt: now, updatedAt: now, worktreeKey };
+      list.push(req);
+      return { req, dup: false };
+    });
+    const command = requestCommand(name, id, args);
+    this.updateStatus();
+    if (result.dup) return `已在等待：同样的请求已经提交过，还没有处理，已更新理由。\n命令：${command}`;
+    this.host.notify(`pi-check：agent 请求你运行 ${command}\n理由：${reason}\n处理：/check requests`, "info");
+    this.host.emit("pi-check:attention", { title: "agent 请求你运行一条规则", body: `${command}\n理由：${reason}`, level: "info" });
+    return `已提交，等用户决定：${command}。用户用 /check requests 处理，运行结果或拒绝理由会作为消息送给你。不要等待或反复查询，先做其他工作。`;
+  }
+
+  /** 当前可见的作用域中尚未处理的请求 */
+  pendingRequests(): { req: CheckRequest; scope: Scope }[] {
+    const scopes = [this.local, ...this.remoteScopes.values()].filter((s): s is Scope => !!s);
+    const out: { req: CheckRequest; scope: Scope }[] = [];
+    for (const scope of scopes) for (const req of this.store.readRequests(scope.project.worktreeKey)) out.push({ req, scope });
+    return out.sort((a, b) => a.req.createdAt.localeCompare(b.req.createdAt));
+  }
+
+  private requestItem({ req, scope }: { req: CheckRequest; scope: Scope }): RequestItem {
+    const rule = scope.active.get(req.name)?.ruleSet.rules.find((r) => r.id === req.ruleId);
+    return {
+      name: req.name,
+      ruleId: req.ruleId,
+      args: req.args,
+      reason: req.reason,
+      createdAt: req.createdAt,
+      updatedAt: req.updatedAt,
+      where: where(scope),
+      remote: !!scope.project.host,
+      ...(rule ? { rule } : {}),
+    };
+  }
+
+  /** /check requests：逐个处理，直到用户选择以后再说或没有请求。没有界面时只列出。 */
+  async requestsCommand(): Promise<void> {
+    if (this.isChild) return;
+    await this.cwdScope();
+    for (;;) {
+      const pending = this.pendingRequests();
+      const items = pending.map((p) => this.requestItem(p));
+      if (!this.host.hasUI() || pending.length === 0) {
+        this.host.appendUserEntry({ title: "pi-check：待你决定的请求", body: requestsText(items), level: "info" });
+        return;
+      }
+      const choice = await this.chooseRequest(items);
+      if (!choice || choice.action === "later") return;
+      const picked = pending[choice.index];
+      if (!picked) return;
+      if (choice.action === "reject") {
+        // 理由可以留空；在输入框按 Esc 表示不拒绝了，回到列表
+        const reason = this.host.input ? await this.host.input("拒绝理由（可以留空，会告诉 agent）") : "";
+        if (reason === undefined) continue;
+        this.decide(picked, { action: "reject", reason: reason.trim() });
+      } else {
+        const args = choice.action === "edit" ? splitArgs(choice.args.trim()) : picked.req.args;
+        this.decide(picked, { action: "run", args });
+      }
+    }
+  }
+
+  /** TUI 用列表界面；其他界面用 select 与 input */
+  private async chooseRequest(items: RequestItem[]): Promise<RequestChoice | undefined> {
+    const tui = await this.host.showRequests?.(buildRequestsView(items), items.map((i) => i.args));
+    if (tui) return tui;
+    const later = "以后再说";
+    const labels = items.map((it, i) => `${i + 1}. ${requestCommand(it.name, it.ruleId, it.args)} —— ${it.reason.split("\n")[0]}`);
+    const picked = await this.host.select("pi-check：agent 请求你运行的规则（选择一个处理）", [...labels, later]);
+    const index = picked ? labels.indexOf(picked) : -1;
+    const item = items[index];
+    if (!item) return { action: "later" };
+    const detail = buildRequestsView([item]).sections[0]?.body ?? "";
+    const acts = ["运行", "修改参数后运行", "拒绝", later];
+    const act = await this.host.select(`${detail}\n\n怎么处理？`, acts);
+    if (act === "运行") return { action: "run", index };
+    if (act === "拒绝") return { action: "reject", index };
+    if (act === "修改参数后运行") {
+      const edited = await this.host.input?.(`参数（运行 /check ${item.name} ${item.ruleId} <参数>）`, item.args.map(quoteArg).join(" "));
+      return edited === undefined ? { action: "later" } : { action: "edit", index, args: edited };
+    }
+    return { action: "later" };
+  }
+
+  /** 用户的决定：运行（与 /check <name> <id> <args> 相同的路径）或拒绝；结果回告 agent。 */
+  private decide(p: { req: CheckRequest; scope: Scope }, d: { action: "run"; args: string[] } | { action: "reject"; reason: string }): void {
+    const { req, scope } = p;
+    this.store.updateRequests(req.worktreeKey, (list) => {
+      const i = list.findIndex((r) => r.id === req.id);
+      if (i >= 0) list.splice(i, 1);
+    });
+    this.updateStatus();
+    const asked = requestCommand(req.name, req.ruleId, req.args);
+    const head = `${tag} 你请求的 ${asked}（理由：${clip(req.reason, 200)}）`;
+    if (d.action === "reject") {
+      this.deliverUserDecision(`${head}：用户拒绝了，没有运行。${d.reason ? `\n用户的理由：${d.reason}` : "用户没有写理由。"}`);
       return;
     }
-    this.startBackgroundScript(f, {}, "user", () => Promise.resolve(""), undefined, args);
+    const ran = requestCommand(req.name, req.ruleId, d.args);
+    const edited = ran !== asked ? `用户把参数改为 ${ran} 后运行` : "用户批准并运行了";
+    const err = this.runManual(scope, req.name, req.ruleId, d.args, (res) => {
+      if (res === "aborted") {
+        this.deliverUserDecision(`${head}：${edited}，但用户在完成前停止了它。`);
+        return;
+      }
+      const verdict = res.verdict === "pass" ? "合格（退出码 0）" : res.verdict === "fail" ? "不合格（退出码 3）" : `规则程序出错${res.notRun ? "，没能运行" : ""}`;
+      this.deliverUserDecision(`${head}：${edited}。结果：${verdict}。\n${clip(res.output || "（没有输出）", PER_RULE_LIMIT)}`);
+    });
+    if (err) {
+      this.tellUser(`没能运行 ${ran}`, err, "warning");
+      this.deliverUserDecision(`${head}：${edited}，但没能运行：${err}`);
+    }
+  }
+
+  /** 用户的决定送给 agent：工作时下一步之前送到，空闲时唤醒（用户的操作，不占后台唤醒的次数）。 */
+  private deliverUserDecision(text: string): void {
+    if (this.disposed) return;
+    this.host.sendToAgent(text, { wake: this.host.isIdle() && !this.inBeforeSettle });
   }
 
   // ── check_register ──────────────────────────────────────────────────────────
@@ -1448,15 +1626,18 @@ export class Engine {
 
   private updateStatus(): void {
     if (this.disposed) return;
+    const n = this.isChild ? 0 : this.pendingRequests().length;
+    const waiting = n > 0 ? ` · 待你决定 ${n}` : "";
     const tasks = this.tasks.list();
     if (tasks.length > 0) {
-      this.host.setStatus(`⟳ check: ${tasks.map((t) => t.key).join(", ")}`);
+      this.host.setStatus(`⟳ check: ${tasks.map((t) => t.key).join(", ")}${waiting}`);
       return;
     }
     const conn = this.connected();
     const remote = conn ? [...this.remoteScopes.values()].find((s) => s.project.host === conn.host && s.active.size > 0 && insidePosix(conn.cwd, s.project.root)) : undefined;
-    if (remote) this.host.setStatus(`✓ check ⇄ ${conn?.host}`);
-    else this.host.setStatus(this.active.size > 0 ? `✓ check` : undefined);
+    if (remote) this.host.setStatus(`✓ check ⇄ ${conn?.host}${waiting}`);
+    else if (this.active.size > 0) this.host.setStatus(`✓ check${waiting}`);
+    else this.host.setStatus(n > 0 ? `check · 待你决定 ${n}` : undefined);
   }
 
   /** 测试用：当前的计数 */
@@ -1478,6 +1659,10 @@ function remoteUnsupported(r: Rule): string | undefined {
   if (r.do.type === "agent") return "独立审查的审查者在本地运行，读不到远端文件，远端项目暂不支持。";
   if (r.when.event === "timer") return "定时规则只在本机项目中运行。";
   return undefined;
+}
+
+function sameArgs(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
 }
 
 function elapsed(since: Date): string {

@@ -6,12 +6,12 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { confirmText } from "../src/confirm.ts";
+import { confirmText, quoteArg } from "../src/confirm.ts";
 import { Engine, type Host, type UserEntry } from "../src/engine.ts";
 import { EventRemote } from "../src/remote.ts";
 import { PiPrintReviewer, SubagentReviewer } from "../src/reviewer.ts";
 import { Store } from "../src/store.ts";
-import { showConfirm } from "./confirm-view.ts";
+import { showConfirm, showRequests } from "./confirm-view.ts";
 
 const MESSAGE_TYPE = "pi-check";
 const ENTRY_TYPE = "pi-check-report";
@@ -61,6 +61,18 @@ export default function piCheck(pi: ExtensionAPI): void {
       // RPC 等没有终端组件的界面：用纯文本
       const choice = await ctx.ui.select(confirmText(view), ["确认生效", "拒绝"], { blockedKind: "permission" });
       return choice === "确认生效";
+    },
+    input: async (title, prefill) => {
+      const ctx = ctxRef;
+      if (!ctx?.hasUI) return undefined;
+      // ui.input 不能预填；有预填内容时用单行也能用的 editor
+      if (prefill !== undefined) return ctx.ui.editor(title, prefill).then((v) => v?.replace(/\s*\n\s*/g, " "));
+      return ctx.ui.input(title, undefined, { blockedKind: "question" });
+    },
+    showRequests: async (view, args) => {
+      const ctx = ctxRef;
+      if (!ctx?.hasUI || ctx.mode !== "tui") return null;
+      return showRequests(ctx.ui, view, args.map((a) => a.map(quoteArg).join(" ")));
     },
     setStatus: (text) => {
       if (ctxRef?.hasUI) ctxRef.ui.setStatus("pi-check", text);
@@ -193,12 +205,35 @@ export default function piCheck(pi: ExtensionAPI): void {
     },
   });
 
+  pi.registerTool({
+    name: "check_request",
+    label: "Check Request",
+    description:
+      "请求用户运行一条只能由用户运行的 pi-check 规则（manual + script，例如批准一项决定）。" +
+      "立即返回「已提交，等用户决定」或「已在等待」，不会等用户；用户用 /check requests 运行、改参数后运行或拒绝，结果作为消息送给你。",
+    promptSnippet: "Ask the user to run a user-only pi-check rule (name, id, args, reason)",
+    promptGuidelines: [
+      "Use check_request when pi-check says a command can only be run by the user, or a skill tells you to request a user decision; give a clear reason. Do not wait or poll for the result.",
+    ],
+    parameters: Type.Object({
+      name: Type.String({ description: "规则集名字" }),
+      id: Type.String({ description: "规则 id" }),
+      args: Type.Optional(Type.Array(Type.String(), { description: "建议的参数，用户可以修改" })),
+      reason: Type.String({ description: "给用户看的理由：为什么需要运行、建议怎么决定" }),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      ctxRef = ctx;
+      const text = engine ? await engine.requestRun(params.name, params.id, params.args ?? [], params.reason) : "pi-check 还没有启动";
+      return { content: [{ type: "text", text }], details: {} };
+    },
+  });
+
   pi.registerCommand("check", {
-    description: "pi-check：查看规则与结果；confirm/remove/stop <name>；或运行 manual 规则 <name> <id> [参数]",
+    description: "pi-check：查看规则与结果；requests 处理 agent 的请求；confirm/remove/stop <name>；或运行 manual 规则 <name> <id> [参数]",
     getArgumentCompletions: (prefix) => {
       const words = prefix.split(/\s+/);
       if (words.length > 1 || !engine) return null;
-      const items = ["confirm", "remove", "stop", ...engine.active.keys()].filter((v) => v.startsWith(words[0] ?? ""));
+      const items = ["confirm", "remove", "stop", "requests", ...engine.active.keys()].filter((v) => v.startsWith(words[0] ?? ""));
       return items.length ? items.map((v) => ({ value: v, label: v })) : null;
     },
     handler: async (args, ctx) => {

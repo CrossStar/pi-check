@@ -22,13 +22,26 @@ pi --no-extensions -e ./extensions/index.ts
 |---|---|---|
 | agent | `check_register(path)` | 注册 skill 的 `check/` 文件夹；返回已生效、等待确认、已拒绝或字段有误 |
 | agent | `check_run(name, id)` | 发起独立审查；立即返回已开始、正在审查、仍然有效或已达上限 |
+| agent | `check_request(name, id, args?, reason)` | 请求用户运行一条只能由用户运行的规则；立即返回已提交或已在等待 |
 | 用户 | `/check` | 查看规则、最近结果与后台任务 |
+| 用户 | `/check requests` | 处理 agent 的请求：运行、改参数后运行、拒绝或以后再说 |
 | 用户 | `/check confirm <name>` | 确认改动后的规则 |
 | 用户 | `/check remove <name>` | 移除规则 |
 | 用户 | `/check stop <name> <id>` | 停止后台任务 |
 | 用户 | `/check <name> <id> [参数]` | 运行 manual 规则 |
 
 其他插件可以监听 `pi-check:ready`、`pi-check:settled`、`pi-check:attention`。
+
+### 请求用户运行（check_request）
+
+`event = "manual"`、`type = "script"` 的规则只能由用户运行，agent 直接运行同一条命令会被拦下。需要用户作决定时（例如批准一项决定），agent 调用 `check_request(name, id, args?, reason)`：
+
+- 规则不存在、不是 manual、或是独立审查时返回错误并说明原因。
+- 同一 name、id、args 的请求还没处理时不重复登记，返回「已在等待」并更新理由；否则返回「已提交，等用户决定」。不阻塞，不弹出对话框。
+- 请求保存在 `<agentDir>/pi-check/requests/<worktree>.json`（远端项目用远端的 worktreeKey），重启后仍在。
+- 状态栏显示「待你决定 N」，新请求到来时通知一次（理由与完整命令）；`/check` 列表显示待处理的数量。
+
+用户运行 `/check requests`：TUI 中是与确认规则集相同的界面，上方是请求，下方是理由、完整命令与规则说明；`y` 运行，`e` 改参数后运行（预填 agent 的建议），`n` 拒绝（可填理由），Esc 以后再说。RPC 等界面退回选择框与输入框；print、json 模式只列出请求。运行与用户直接输入 `/check <name> <id> <args>` 走同一条路径（远端项目在远端运行）。运行结果（合格、不合格或出错，以及输出）或拒绝理由作为消息送给 agent：agent 正在工作时在下一步之前送到，空闲时唤醒它。
 
 ### 独立审查与审查者
 
@@ -105,6 +118,7 @@ npm run verify   # 类型检查 + 测试
 - 审查者：设计中是另起的 pi 进程。现在 pi-subagents 可用时改用它的子 agent（经 `pi.events` 的 `subagents:rpc:spawn`），不可用、print/json 模式、规则指定了非默认的 `tools`、或调用失败时回退到 `pi -p`。设计原则「不依赖其他插件」仍成立：pi-subagents 是可选的。
 - 审查第 4 步：设计中是把回复原样写入 `output`，再运行 `prompt` 看是否有效，格式不对就恢复旧文件。实际中审查者常漏抄指纹，整份审查白做。现在改为由 `prompt` 命令在 `PI_CHECK_REVIEW_REPLY` 模式下生成最终文件（它加指纹）；它报告缺内容时把说明交回审查者整理一次格式（不重新审查）；仍不行、审查期间内容改过、或规则程序出错时，原始回复存到 `<agentDir>/pi-check/reviews/<worktree>/`，通知中有路径。`prompt` 是任务文件时仍原样写入。
 - 远端项目（设计之外）：见上文「远端项目」。timer 与独立审查只在本机项目中执行。
+- `check_request` 与 `/check requests`（设计之外）：设计中只由用户执行的规则，agent 只能请用户自己输入命令；现在 agent 可以登记请求，用户在列表中处理，结果自动回告 agent。`requests` 成为保留字，不能用作规则集名字。
 - 命令匹配按设计先去掉引号，所以 `echo "git push --force"` 中的文字也会被匹配；这是有意的取舍，宁可多拦。
 
 ## License

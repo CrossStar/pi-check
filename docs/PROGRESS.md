@@ -53,6 +53,22 @@
 
 在 TUI 中试用，按体验调整确认对话框（规则多时可能过长，可考虑改为 `ui.custom` 的可滚动视图）。
 
+## check_request（对设计的扩展）
+
+目标：agent 不能自己运行只由用户执行的规则（manual + script），但可以登记请求，由用户在 `/check requests` 中处理，结果回告 agent。research skill 已按接口写好调用方式。
+
+关键决策：
+- 校验依据与 userOnlyCommand 相同：manual 且 type = script。审查（type = agent）拒绝并提示用 check_run。
+- 请求存 `<store>/requests/<hash(worktreeKey)>.json`；去重键是 name + id + args，重复时只更新理由。
+- 运行走 `runManual`，与 `/check <name> <id> <args>` 同一条路径（包括远端）；`startBackgroundScript` 增加 `after` 回调，把结果回告 agent。
+- 回告不占后台检查的唤醒次数：这是用户的操作，agent 空闲时总是唤醒。
+- 界面：`extensions/confirm-view.ts` 抽出 `ListDetailComponent`（列表 + 可滚动详情），`ConfirmComponent` 与 `RequestsComponent` 共用；`e` 在组件内用 pi-tui 的 `Input` 编辑参数（`ui.input` 不能预填）。没有 TUI 时用 `ui.select`，改参数用 `ui.editor`（可预填），换行合并成空格。
+
+验证：`test/request.test.ts` 11 个、`test/remote.test.ts` 中远端请求 1 个。没有在真实 TUI 中试过 `/check requests`（子 agent 不能启动 pi）。
+
+待办：
+- [ ] 真实 TUI 中试 `/check requests`：y、e（输入框光标与中文输入）、n、Esc。
+
 ## 远端项目（消费 pi-ssh 的中立协议）
 
 目标：规则对 pi-ssh 远端编辑的文件同样生效，不再「远端编辑静默合格」。只消费 `pi.events` 上的 `remote:rpc:ping/state/exec` 与广播 `remote:state`，不导入 pi-ssh。
