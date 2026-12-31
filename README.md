@@ -9,7 +9,7 @@
 ## 安装
 
 ```bash
-pi install git:github.com/<owner>/pi-check
+pi install git:github.com/CrossStar/pi-check
 # 只试一次，不写入设置
 pi -e ./extensions/index.ts
 ```
