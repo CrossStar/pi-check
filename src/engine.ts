@@ -1043,7 +1043,8 @@ export class Engine {
   }
 
   /** 启动一次独立审查。返回给发起者的状态。 */
-  startReview(f: Found, initiator: Initiator): "started" | "running" {
+  /** passFiles：定时审查开始时 changed 所匹配文件的指纹；审查完成或仍然有效时记为基线，内容不变就不再启动。 */
+  startReview(f: Found, initiator: Initiator, passFiles?: Record<string, string>): "started" | "running" {
     const project = f.scope.project;
     if (this.tasks.isRunning(f.key) || this.store.reviewLockHolder(project.worktreeKey)) return "running";
     const info = this.tasks.start(f.key, "review", initiator, async (signal, task) => {
@@ -1064,6 +1065,7 @@ export class Engine {
           io: this.reviewIO(f),
         });
         this.record(f, initiator, res.status, res.message, Date.now() - start);
+        if (passFiles && (res.status === "written" || res.status === "valid")) this.savePass(f.scope, f.key, passFiles);
         if (!this.disposed) this.deliverReview(f, initiator, res);
       } finally {
         this.store.releaseReviewLock(project.worktreeKey, owner);
@@ -1076,6 +1078,7 @@ export class Engine {
     if (res.status === "aborted") return;
     const output = (f.rule.do as AgentDo).output;
     const ok = res.status === "written" || res.status === "valid";
+    if (initiator === "timer" && res.status === "valid") return; // 定时检查发现无事可做：不打扰
     if (initiator === "user" || initiator === "timer") {
       this.tellUser(`审查 ${f.key}`, res.message, ok ? "info" : "warning");
       return;
@@ -1729,7 +1732,7 @@ export class Engine {
     const scope = when.changed ? await this.changedSincePassFresh(f.scope, f.key, when.changed) : undefined;
     if (scope && scope.changed.length === 0) return;
     if (f.rule.do.type === "agent") {
-      this.startReview(f, "timer");
+      this.startReview(f, "timer", scope?.current);
       return;
     }
     this.startBackgroundScript(

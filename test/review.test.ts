@@ -207,6 +207,54 @@ describe("runReview", () => {
   });
 });
 
+describe("定时的审查规则", () => {
+  it("写入后记下基线：内容不变不再启动；仍然有效时不打扰用户", async () => {
+    const s = setup(
+      toml(
+        "research",
+        rule("curate", `event = "timer"\nevery = "2h"\nchanged = ["src/**"]`, `type = "agent"\nprompt = ["${NODE}", "{here}/rules/prompt.mjs"]\noutput = "review/audit.md"\ntimeout = 20`),
+        `[protect]\ndeny = ["review/audit.md"]`,
+      ),
+      { "rules/prompt.mjs": PROMPT_JS },
+    );
+    const reviewer = fakeReviewer(["# 审查\n无"]);
+    s.host.reviewer = reviewer;
+    write(s.root, "src/a.py", "v1");
+    await registered(s);
+    const scope = (s.engine as unknown as { local: { active: Map<string, { ruleSet: { rules: unknown[] } }>; project: { worktreeKey: string } } }).local;
+    const active = scope?.active.get("research");
+    const found = { scope, active, rule: active?.ruleSet.rules[0], key: "research/curate" } as never;
+    await s.engine.fireTimer(found);
+    await until(() => s.engine.running.length === 0 && existsSync(join(s.root, "review/audit.md")));
+    await until(() => s.host.entries.some((e) => /审查 research\/curate/.test(e.title)));
+    assert.equal(reviewer.calls.length, 1);
+    const shown = s.host.entries.length;
+    // 内容没变：不启动
+    await s.engine.fireTimer(found);
+    await sleep(100);
+    assert.equal(reviewer.calls.length, 1);
+    assert.equal(s.engine.running.length, 0);
+    // 改了：指纹变了，重新审查
+    write(s.root, "src/b.txt", "");
+    await s.engine.fireTimer(found);
+    await until(() => s.engine.running.length === 0);
+    await sleep(50);
+    assert.equal(reviewer.calls.length, 2, "指纹变了就重新审查");
+    assert.ok(s.host.entries.length > shown);
+    // 没有基线（例如换了机器）而输出仍然有效（prompt 返回 0）：不启动审查者，也不打扰用户，并记下基线
+    const before = s.host.entries.length;
+    s.store.updateState(scope.project.worktreeKey, (st) => {
+      delete st.passed["research/curate"];
+    });
+    await s.engine.fireTimer(found);
+    await until(() => s.engine.running.length === 0);
+    await sleep(100);
+    assert.equal(reviewer.calls.length, 2);
+    assert.equal(s.host.entries.length, before);
+    assert.ok(s.store.readState(scope.project.worktreeKey).passed["research/curate"]);
+  });
+});
+
 describe("check_run 与审查", () => {
   it("发起后立即返回；审查期间 agent 能继续编辑；agent 已停下时会被唤醒（验收 9）", async () => {
     const s = reviewSetup();
