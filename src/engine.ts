@@ -37,6 +37,8 @@ import { type Initiator, type TaskInfo, Tasks } from "./tasks.ts";
 import { RESERVED_NAMES, type AgentDo, type EventName, type Rule, type RuleSet, type ScriptDo } from "./types.ts";
 
 export const MAX_AGENT_REVIEWS = 3;
+/** 用户每次输入后，后台检查最多唤醒 agent 几次（同一规则的结果与上次唤醒时相同则不再唤醒） */
+export const MAX_WAKES = 3;
 export const EDIT_TOOLS = new Set(["write", "edit"]);
 export const SHELL_TOOLS = new Set(["bash"]);
 const RECENT_LIMIT = 50;
@@ -208,6 +210,8 @@ export class Engine {
   /** 本轮用户输入后的计数 */
   private settleContinued = false;
   private wakes = 0;
+  /** 本轮用户输入后，每条规则上次唤醒 agent 时的结果 */
+  private wokeWith = new Map<string, string>();
   private agentReviews = 0;
   private askAllowed = new Set<string>();
   private pendingContext: string[] = [];
@@ -347,6 +351,7 @@ export class Engine {
     if (fromUser) {
       this.settleContinued = false;
       this.wakes = 0;
+      this.wokeWith.clear();
       this.agentReviews = 0;
       this.askAllowed.clear();
     }
@@ -980,27 +985,36 @@ export class Engine {
       else this.tellUser(`定时检查 ${f.key} 不合格`, res.output, "warning");
       return;
     }
-    this.deliverToAgent(text, false);
+    this.deliverToAgent(text, { key: f.key, output: res.output });
   }
 
   /**
-   * 送给 agent：在工作时下一步之前送到；空闲时唤醒它（用户每次输入后最多一次），
-   * 超过就只告诉用户。mustNotify：审查完成一定通知发起者，超过次数时仍放进上下文，只是不唤醒。
+   * 送给 agent：在工作时下一步之前送到；空闲时唤醒它。
+   * - check：后台检查的结果。用户每次输入后最多唤醒 MAX_WAKES 次；同一规则的结果与上次唤醒时相同
+   *   （agent 改不好）时不再唤醒。不唤醒时仍放进上下文，并告诉用户。
+   * - 不带 check：agent 自己请求的结果（它发起的审查完成），总是唤醒；次数已由 MAX_AGENT_REVIEWS 限住。
    */
-  private deliverToAgent(text: string, mustNotify: boolean): void {
+  private deliverToAgent(text: string, check?: { key: string; output: string }): void {
     if (this.disposed) return;
     const idle = this.host.isIdle() && !this.inBeforeSettle;
     if (!idle && !this.inBeforeSettle) {
       this.host.sendToAgent(text, { wake: false });
       return;
     }
-    if (this.wakes < 1) {
-      this.wakes++;
+    if (!check) {
       this.host.sendToAgent(text, { wake: true });
       return;
     }
-    if (mustNotify) this.host.sendToAgent(text, { wake: false });
-    this.tellUser("后台检查的结果（已达唤醒上限，未唤醒 agent）", text.replace(`${tag} `, ""), "warning");
+    const same = this.wokeWith.get(check.key) === check.output;
+    if (!same && this.wakes < MAX_WAKES) {
+      this.wakes++;
+      this.wokeWith.set(check.key, check.output);
+      this.host.sendToAgent(text, { wake: true });
+      return;
+    }
+    this.host.sendToAgent(text, { wake: false });
+    const why = same ? "结果与上次唤醒时相同，agent 没能改好" : `用户这次输入后已唤醒 ${MAX_WAKES} 次`;
+    this.tellUser(`后台检查的结果（${why}，未唤醒 agent；发一句话让它继续）`, text.replace(`${tag} `, ""), "warning");
   }
 
   /** 审查所在的位置：本机项目目录，或远端项目（prompt 与 output 在远端，审查者读本机镜像） */
@@ -1049,7 +1063,7 @@ export class Engine {
       return;
     }
     const next = res.status === "written" ? `请读 ${output} 并处理其中的意见。` : res.status === "stale" ? "需要时重新发起审查。" : "";
-    this.deliverToAgent(`${tag} 独立审查 ${f.key}：${res.message}${next ? `\n${next}` : ""}`, true);
+    this.deliverToAgent(`${tag} 独立审查 ${f.key}：${res.message}${next ? `\n${next}` : ""}`);
   }
 
   // ── check_run：agent 发起独立审查 ─────────────────────────────────────────

@@ -319,7 +319,7 @@ describe("agent_settled（验收 8）", () => {
     assert.ok(s.host.entries.some((e) => /自己出错/.test(e.title) && /没有要求 agent 修改/.test(e.body)));
   });
 
-  it("后台规则：agent 已停下时唤醒它，用户每次输入后最多一次", async () => {
+  it("后台规则：agent 已停下时唤醒它；结果与上次唤醒时相同就不再唤醒", async () => {
     const s = setup(
       toml("demo", rule("slow", `event = "agent_settled"`, `type = "script"\nrun = ["${NODE}", "-e", "setTimeout(()=>{console.log('慢检查不合格');process.exit(3)}, 100)"]\nbackground = true`)),
     );
@@ -329,10 +329,26 @@ describe("agent_settled（验收 8）", () => {
     assert.equal(s.host.toAgent[0]?.wake, true);
     assert.match(s.host.toAgent[0]?.text ?? "", /慢检查不合格/);
     await s.engine.beforeSettle();
-    await until(() => s.engine.running.length === 0);
-    await sleep(50);
+    await until(() => s.host.toAgent.length > 1);
     assert.equal(s.host.toAgent.filter((m) => m.wake).length, 1);
-    assert.ok(s.host.entries.some((e) => /唤醒上限/.test(e.title)));
+    assert.ok(s.host.entries.some((e) => /结果与上次唤醒时相同/.test(e.title)));
+  });
+
+  it("后台规则：每次发现不同的问题时唤醒，用户每次输入后最多 3 次", async () => {
+    const s = setup(
+      toml("demo", rule("slow", `event = "agent_settled"`, `type = "script"\nrun = ["${NODE}", "-e", "setTimeout(()=>{console.log('问题 ' + Date.now());process.exit(3)}, 50)"]\nbackground = true`)),
+    );
+    await registered(s);
+    for (let i = 1; i <= 4; i++) {
+      await s.engine.beforeSettle();
+      await until(() => s.host.toAgent.length >= i);
+    }
+    assert.deepEqual(s.host.toAgent.map((m) => m.wake), [true, true, true, false]);
+    assert.ok(s.host.entries.some((e) => /已唤醒 3 次/.test(e.title)));
+    s.engine.beforeAgentStart(true);
+    await s.engine.beforeSettle();
+    await until(() => s.host.toAgent.length >= 5);
+    assert.equal(s.host.toAgent[4]?.wake, true, "用户再输入后重新计数");
   });
 
   it("pi -p 停下之前等后台任务完成（验收 12）", async () => {
