@@ -126,3 +126,10 @@
 - 删掉 `remoteUnsupported` 与「远端不执行」的通知与标注。
 - 端到端（真实 pi + pi-ssh + pi-subagents，moon）：远端项目 check_run audit → 审查者 pi-subagents 读本机镜像（1 个文件，跳过 3 MB 的 weights.bin）→ moon 上的 review/audit.md 首行是程序生成的指纹。镜像目录审查后已删除。
 
+## /check 面板
+
+- `/check` 原来在 TUI 中输出一段纯文本记录，不好读。改为 `OverviewComponent`（复用 ListDetailComponent）：项目包括待决定的请求、每个规则集（本机与远端）、运行中的任务、最近结果；每项带可用操作（`ConfirmSection.actions`），底部只显示选中项能做的事。操作执行后回到面板。
+- 面板打开时订阅 engine 的变化（任务开始或结束、有新结果），重新生成内容，保持选中同一项。
+- 快捷键 `alt+down`：pi 在主界面没有占用（只在模型排序界面中用）。
+- 真实 TUI 验证：请求 → Enter → y 运行 → 回到面板；skill 改动 → c → 确认界面 → 回到面板显示已生效。
+

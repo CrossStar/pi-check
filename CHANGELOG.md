@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `/check` 在 TUI 中改为可交互的面板（列表加详情，与确认规则集相同的布局），快捷键 `alt+↓`；可在面板中处理请求、确认改动、停止任务，打开时随后台任务更新。
 - `check_request(name, id, args?, reason)` 工具：agent 请求用户运行一条只能由用户运行的规则（manual + script），立即返回，请求持久保存、同样的请求不重复登记。用户用 `/check requests` 运行、改参数后运行或拒绝（TUI 中与确认规则集相同的列表界面），结果或拒绝理由作为消息送给 agent。状态栏显示「待你决定 N」。`requests` 成为保留字。
 
 - 远端项目：消费 `pi.events` 上的中立协议（`remote:rpc:ping/state/exec` 与广播 `remote:state`，pi-ssh 提供），规则对远端编辑的文件同样生效。项目身份改为「主机 + 远端项目根目录」；保护、tool_call、tool_result、agent_settled、停下时补查、session_start/compact 与 manual 在远端运行；timer 与独立审查也在远端执行（审查者读远端项目的本机只读镜像）；工具指向正在重连的主机时，tool_call 等它连上再按远端检查。只有保护的规则集确认后写明保护内容。远端不可用时明确告诉 agent 规则没有执行，不再静默合格。没有提供者时行为不变。

@@ -11,7 +11,7 @@
 import { existsSync } from "node:fs";
 import { join, posix } from "node:path";
 import { randomBytes } from "node:crypto";
-import { buildConfirmView, buildRequestsView, type ConfirmView, quoteArg, type RequestItem, requestCommand, requestsText } from "./confirm.ts";
+import { buildConfirmView, buildRequestsView, type ConfirmView, quoteArg, type RequestItem, requestCommand, requestsText, ruleSummary, WHEN_TEXT } from "./confirm.ts";
 import { matchesAny } from "./glob.ts";
 import {
   confirm as confirmRecord,
@@ -68,7 +68,23 @@ export interface Host {
    * 返回 null 表示当前界面不支持，改用 select 与 input。
    */
   showRequests?(view: ConfirmView, args: readonly (readonly string[])[]): Promise<RequestChoice | null>;
+  /**
+   * TUI 中的 /check 面板（与确认规则集相同的布局）。每项可用的操作在 section.actions 中。
+   * 返回用户选的操作；null 表示当前界面不支持，改用纯文本。
+   */
+  showOverview?(view: ConfirmView, live: OverviewLive): Promise<OverviewChoice | null>;
 }
+
+/** /check 面板中一项可用的操作：key 是按键，label 是底部提示 */
+export interface OverviewAction {
+  key: string;
+  label: string;
+}
+
+export type OverviewChoice = { index: number; key: string } | { action: "close" };
+
+/** 面板打开期间的更新：后台任务开始、结束或有新结果时，用新内容重画。返回取消订阅的函数。 */
+export type OverviewLive = (onView: (view: ConfirmView) => void) => () => void;
 
 /** 用户在请求列表中的决定 */
 export type RequestChoice =
@@ -186,7 +202,10 @@ export class Engine {
     this.host = host;
     this.store = store;
     this.isChild = isChild;
-    this.tasks = new Tasks(() => this.updateStatus());
+    this.tasks = new Tasks(() => {
+      this.updateStatus();
+      this.changed();
+    });
     if (host.remote) {
       this.offRemote = host.remote.onChange((s) => {
         for (const site of this.sites.values()) site.invalidate();
@@ -1058,8 +1077,139 @@ export class Engine {
     return this.local;
   }
 
+  /** /check：TUI 中是可交互的面板，其他界面是纯文本 */
   private async showOverview(only?: string): Promise<void> {
     if (!this.local) return this.host.notify("pi-check：还没有项目", "warning");
+    if (this.host.hasUI() && this.host.showOverview && !only) {
+      for (;;) {
+        const panel = await this.overviewPanel();
+        const choice = await this.host.showOverview(panel.view, (onView) => {
+          const fn = () => void this.overviewPanel().then((p) => {
+            panel.run = p.run;
+            onView(p.view);
+          });
+          this.changeListeners.add(fn);
+          return () => this.changeListeners.delete(fn);
+        });
+        if (choice === null) break; // 不支持面板：退回纯文本
+        if ("action" in choice) return;
+        const act = panel.run[choice.index]?.[choice.key];
+        if (!act) return;
+        const again = await act();
+        if (!again) return;
+      }
+    }
+    return this.overviewText(only);
+  }
+
+  /** 面板的内容：待决定的请求、规则集、后台任务、最近结果。run[i][key] 执行第 i 项的操作，返回 true 时重新打开面板。 */
+  private async overviewPanel(): Promise<{ view: ConfirmView; run: Record<string, () => Promise<boolean>>[] }> {
+    const sections: ConfirmView["sections"] = [];
+    const run: Record<string, () => Promise<boolean>>[] = [];
+    const add = (sec: ConfirmView["sections"][number], acts: [OverviewAction, () => Promise<boolean>][] = []) => {
+      sections.push({ ...sec, ...(acts.length ? { actions: acts.map(([a]) => a) } : {}) });
+      run.push(Object.fromEntries(acts.map(([a, f]) => [a.key, f])));
+    };
+    const { scope: remote, error, conn } = await this.cwdScope();
+    const scopes: Scope[] = [];
+    if (remote) scopes.push(remote);
+    for (const s of this.remoteScopes.values()) if (s !== remote && this.hasRecords(s)) scopes.push(s);
+    scopes.push(this.local as Scope);
+
+    const requests = this.pendingRequests();
+    if (requests.length) {
+      const first = requests[0] as (typeof requests)[number];
+      add(
+        {
+          label: `待你决定 ${requests.length}`,
+          when: "请求",
+          summary: `${first.req.name} ${first.req.ruleId}：${first.req.reason.split("\n")[0]}${requests.length > 1 ? ` 等 ${requests.length} 个` : ""}`,
+          body: requests.map((p, i) => `${i + 1}. ${requestCommand(p.req.name, p.req.ruleId, p.req.args)}\n   理由：${p.req.reason}`).join("\n\n"),
+          attention: true,
+        },
+        [[{ key: "enter", label: "Enter 处理" }, async () => (await this.requestsCommand(), true)]],
+      );
+    }
+    if (conn && error) add({ label: "远端", when: conn.host, summary: "求不出远端项目", body: error, attention: true });
+
+    for (const scope of scopes) {
+      const records = Object.values(this.store.repo(scope.project.repoKey));
+      const place = scope.project.host ? `远端 ${scope.project.host}` : "本机";
+      if (records.length === 0) {
+        add({ label: "（没有规则）", when: place, summary: "本项目没有注册规则，pi-check 不起作用", body: `项目：${where(scope)}\n\n注册：让 agent 按 skill 调用 check_register。` });
+        continue;
+      }
+      for (const record of records) {
+        const a = scope.active.get(record.name);
+        const src = sourceState(record);
+        const pending = !record.confirmed;
+        const changed = !pending && src.kind === "changed";
+        const status = pending ? "等待确认" : src.kind === "same" ? "已生效" : src.kind === "missing" ? "已生效，来源不见了" : `skill 有改动（${src.files.length} 个文件）`;
+        const lines = [`状态：${status}`, `项目：${where(scope)}`, `来源：${record.source}`];
+        if (a) {
+          lines.push("", "规则：");
+          for (const r of a.ruleSet.rules) lines.push(`  • ${r.id}　${WHEN_TEXT[r.when.event]}${r.do.type === "agent" ? " · 审查" : r.do.background ? " · 后台" : ""}　${ruleSummary(r)}`);
+          const p = a.ruleSet.protect;
+          if (p.deny.length) lines.push("", `不能编辑：${p.deny.join("、")}`);
+          if (p.ask.length) lines.push(`编辑前先问：${p.ask.join("、")}`);
+        }
+        try {
+          const copy = await scope.site.copyState(scope.project, record, this.store);
+          if (copy.kind === "differs" || copy.kind === "missing") lines.push("", `项目副本 checks/${record.name}/ 与已确认的规则不同`);
+        } catch (e) {
+          lines.push("", `项目副本无法检查：${(e as Error).message}`);
+        }
+        if (changed) lines.push("", "改动的文件：", ...(src.kind === "changed" ? src.files.map((f) => `  • ${f}`) : []));
+        const acts: [OverviewAction, () => Promise<boolean>][] = [];
+        if (pending || changed) acts.push([{ key: "c", label: "c 确认改动" }, async () => (await this.confirmCommand(record.name), true)]);
+        add(
+          {
+            label: record.name,
+            when: place,
+            summary: a ? `${status} · ${a.ruleSet.rules.length} 条规则${a.ruleSet.protect.deny.length + a.ruleSet.protect.ask.length ? ` · ${a.ruleSet.protect.deny.length + a.ruleSet.protect.ask.length} 处保护` : ""}` : status,
+            body: lines.join("\n"),
+            ...(pending || changed ? { attention: true } : {}),
+          },
+          acts,
+        );
+      }
+    }
+
+    for (const t of this.tasks.list()) {
+      const [name, id] = t.key.replace(/@.*$/, "").split("/") as [string, string];
+      add(
+        { label: t.key, when: "运行中", summary: `${t.kind === "review" ? "审查" : "规则程序"}，已 ${elapsed(t.startedAt)}`, body: `开始于 ${t.startedAt.toLocaleTimeString()}\n发起：${t.initiator}` },
+        [[{ key: "s", label: "s 停止" }, async () => (this.stopCommand(name, id), true)]],
+      );
+    }
+
+    const recent = this.recent.slice(-10).reverse();
+    if (recent.length) {
+      const icon: Record<string, string> = { pass: "✓", valid: "✓", written: "✓", fail: "✗", error: "!", "bad-format": "!", stale: "↻", skipped: "↻", aborted: "·" };
+      add({
+        label: "最近结果",
+        when: recent[0]?.at.toLocaleTimeString() ?? "",
+        summary: recent.slice(0, 4).map((r) => `${icon[r.verdict] ?? "·"} ${r.key}`).join("  "),
+        body: recent
+          .map((r) => `${icon[r.verdict] ?? "·"} ${r.at.toLocaleTimeString()}  ${r.key}  ${verdictText(r.verdict)}${r.durationMs ? ` ${(r.durationMs / 1000).toFixed(1)}s` : ""}${r.verdict === "fail" || r.verdict === "error" ? `\n    ${r.output.split("\n").slice(0, 3).join("\n    ")}` : ""}`)
+          .join("\n"),
+      });
+    }
+
+    const stats = [...this.sites.values()].filter((s) => s.stats.calls > 0);
+    const uses = [...this.active.values(), ...[...this.remoteScopes.values()].flatMap((s) => [...s.active.values()])].some((a) => a.ruleSet.rules.some((r) => r.do.type === "agent"));
+    const foot = [uses ? `审查者：${this.reviewer.describe()}` : "", stats.length ? `远端往返：${stats.map((s) => `${s.host} ${s.stats.calls} 次`).join("，")}` : ""].filter(Boolean).join(" · ");
+    const view: ConfirmView = {
+      name: "check",
+      source: foot || where(scopes[0] as Scope),
+      overview: [requests.length ? `待你决定 ${requests.length}` : "", this.tasks.list().length ? `运行中 ${this.tasks.list().length}` : ""].filter(Boolean).join(" · "),
+      sections,
+    };
+    return { view, run };
+  }
+
+  private async overviewText(only?: string): Promise<void> {
+    if (!this.local) return;
     const lines: string[] = [];
     const { scope: remote, error, conn } = await this.cwdScope();
     const scopes: Scope[] = [];
@@ -1650,6 +1800,14 @@ export class Engine {
   private record(f: Found, initiator: Initiator, verdict: Report["verdict"], output: string, durationMs?: number): void {
     this.recent.push({ key: f.key, event: f.rule.when.event, initiator, verdict, output, at: new Date(), ...(durationMs !== undefined ? { durationMs } : {}) });
     if (this.recent.length > RECENT_LIMIT) this.recent.splice(0, this.recent.length - RECENT_LIMIT);
+    this.changed();
+  }
+
+  /** /check 面板打开时的订阅者 */
+  private readonly changeListeners = new Set<() => void>();
+
+  private changed(): void {
+    for (const fn of this.changeListeners) fn();
   }
 
   /** 规则程序出错、超时或没能运行：只告诉用户，不要求 agent 改代码。 */

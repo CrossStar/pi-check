@@ -23,7 +23,7 @@ pi --no-extensions -e ./extensions/index.ts
 | agent | `check_register(path)` | 注册 skill 的 `check/` 文件夹；返回已生效、等待确认、已拒绝或字段有误 |
 | agent | `check_run(name, id)` | 发起独立审查；立即返回已开始、正在审查、仍然有效或已达上限 |
 | agent | `check_request(name, id, args?, reason)` | 请求用户运行一条只能由用户运行的规则；立即返回已提交或已在等待 |
-| 用户 | `/check` | 查看规则、最近结果与后台任务 |
+| 用户 | `/check` 或 `alt+↓` | TUI 中是面板：上方列出待决定的请求、规则集、后台任务与最近结果，下方是选中项的详情；底部显示这一项能做的事（Enter 处理请求、c 确认规则集的改动、s 停止任务），面板打开时随后台任务更新。其他界面输出纯文本 |
 | 用户 | `/check requests` | 处理 agent 的请求：运行、改参数后运行、拒绝或以后再说 |
 | 用户 | `/check confirm <name>` | 确认改动后的规则 |
 | 用户 | `/check remove <name>` | 移除规则 |

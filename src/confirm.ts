@@ -16,6 +16,8 @@ export interface ConfirmSection {
   body: string;
   /** 需要用户特别注意（改动、替换） */
   attention?: boolean;
+  /** /check 面板：这一项可用的操作（按键与底部提示） */
+  actions?: { key: string; label: string }[];
 }
 
 export interface ConfirmView {
@@ -26,7 +28,7 @@ export interface ConfirmView {
   sections: ConfirmSection[];
 }
 
-const WHEN_LABEL: Record<EventName, string> = {
+export const WHEN_TEXT: Record<EventName, string> = {
   tool_call: "操作前",
   tool_result: "编辑后",
   agent_settled: "停下时",
@@ -80,7 +82,7 @@ export function confirmText(view: ConfirmView): string {
 }
 
 function whenLabel(r: Rule): string {
-  const base = WHEN_LABEL[r.when.event];
+  const base = WHEN_TEXT[r.when.event];
   if (r.do.type === "agent") return `${base} · 审查`;
   return r.do.background ? `${base} · 后台` : base;
 }

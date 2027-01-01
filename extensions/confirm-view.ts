@@ -6,7 +6,7 @@
 import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, Input, type TUI, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { ConfirmView } from "../src/confirm.ts";
-import type { RequestChoice } from "../src/engine.ts";
+import type { OverviewChoice, OverviewLive, RequestChoice } from "../src/engine.ts";
 
 /** 返回 true 表示确认生效，false 表示拒绝 */
 export async function showConfirm(ui: ExtensionUIContext, view: ConfirmView): Promise<boolean> {
@@ -29,7 +29,7 @@ export interface KeyMatcher {
  * 子类决定标题、底部按钮与按键的含义。
  */
 abstract class ListDetailComponent implements Component {
-  protected readonly view: ConfirmView;
+  protected view: ConfirmView;
   protected readonly tui: TUI;
   protected readonly theme: Theme;
   protected readonly keys: KeyMatcher;
@@ -281,6 +281,67 @@ export class RequestsComponent extends ListDetailComponent {
       return;
     }
     this.redraw();
+  }
+}
+
+// ── /check 面板 ──────────────────────────────────────────────────────────────
+
+/** TUI 中的 /check：上方是请求、规则集、后台任务与最近结果，下方是选中项的详情；底部显示这一项能做什么 */
+export async function showOverview(ui: ExtensionUIContext, view: ConfirmView, live: OverviewLive): Promise<OverviewChoice> {
+  let off = () => {};
+  const result = await ui.custom<OverviewChoice>((tui, theme, keybindings, done) => {
+    const c = new OverviewComponent(view, tui, theme, keybindings, (choice) => {
+      off();
+      done(choice);
+    });
+    off = live((v) => c.update(v));
+    return c;
+  });
+  off();
+  return result ?? { action: "close" };
+}
+
+export class OverviewComponent extends ListDetailComponent {
+  private readonly done: (c: OverviewChoice) => void;
+
+  constructor(view: ConfirmView, tui: TUI, theme: Theme, keys: KeyMatcher, done: (c: OverviewChoice) => void) {
+    super(view, tui, theme, keys);
+    this.done = done;
+  }
+
+  /** 内容有更新：保持选中同一项（按名字），重画 */
+  update(view: ConfirmView): void {
+    const label = this.view.sections[this.selected]?.label;
+    this.view = view;
+    const i = view.sections.findIndex((s) => s.label === label);
+    this.selected = i >= 0 ? i : Math.min(this.selected, Math.max(0, view.sections.length - 1));
+    this.redraw();
+  }
+
+  protected title(): string {
+    const t = this.theme;
+    const over = this.view.overview ? t.fg("warning", `   ${this.view.overview}`) : t.fg("success", "   ✓ 没有待处理的事");
+    return t.fg("accent", t.bold("pi-check")) + over;
+  }
+
+  protected subtitle(): string {
+    return this.view.source;
+  }
+
+  protected footer(): string[] {
+    const t = this.theme;
+    const acts = this.view.sections[this.selected]?.actions ?? [];
+    const own = acts.map((a) => t.fg("accent", t.bold(a.label))).join(t.fg("muted", " · "));
+    return [(own ? `${own}${t.fg("muted", " · ")}` : "") + t.fg("muted", "Esc 关闭") + t.fg("dim", "   ↑↓ 选择 · PgUp/PgDn/空格 滚动")];
+  }
+
+  handleInput(data: string): void {
+    const k = this.keys;
+    if (this.navigate(data)) return this.redraw();
+    if (k.matches(data, "tui.select.cancel") || data === "q") return this.done({ action: "close" });
+    const acts = this.view.sections[this.selected]?.actions ?? [];
+    const key = k.matches(data, "tui.select.confirm") ? "enter" : data.toLowerCase();
+    if (acts.some((a) => a.key === key)) this.done({ index: this.selected, key });
   }
 }
 

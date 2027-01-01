@@ -11,7 +11,7 @@ import { Engine, type Host, type UserEntry } from "../src/engine.ts";
 import { EventRemote } from "../src/remote.ts";
 import { PiPrintReviewer, SubagentReviewer } from "../src/reviewer.ts";
 import { Store } from "../src/store.ts";
-import { showConfirm, showRequests } from "./confirm-view.ts";
+import { showConfirm, showOverview, showRequests } from "./confirm-view.ts";
 
 const MESSAGE_TYPE = "pi-check";
 const ENTRY_TYPE = "pi-check-report";
@@ -73,6 +73,11 @@ export default function piCheck(pi: ExtensionAPI): void {
       const ctx = ctxRef;
       if (!ctx?.hasUI || ctx.mode !== "tui") return null;
       return showRequests(ctx.ui, view, args.map((a) => a.map(quoteArg).join(" ")));
+    },
+    showOverview: async (view, live) => {
+      const ctx = ctxRef;
+      if (!ctx?.hasUI || ctx.mode !== "tui") return null;
+      return showOverview(ctx.ui, view, live);
     },
     setStatus: (text) => {
       if (ctxRef?.hasUI) ctxRef.ui.setStatus("pi-check", text);
@@ -225,6 +230,19 @@ export default function piCheck(pi: ExtensionAPI): void {
       ctxRef = ctx;
       const text = engine ? await engine.requestRun(params.name, params.id, params.args ?? [], params.reason) : "pi-check 还没有启动";
       return { content: [{ type: "text", text }], details: {} };
+    },
+  });
+
+  // 快捷键：打开 /check 面板。alt+down 在主界面没有被 pi 占用（只在模型排序界面中使用）
+  pi.registerShortcut("alt+down", {
+    description: "pi-check：打开 /check 面板",
+    handler: async (ctx) => {
+      ctxRef = ctx;
+      if (!engine) {
+        engine = new Engine(host, new Store(storeBase()));
+        await engine.start(ctx.cwd, "startup");
+      }
+      await engine.command("");
     },
   });
 
