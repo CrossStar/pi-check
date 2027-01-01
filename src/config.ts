@@ -283,7 +283,7 @@ export function parseRuleSet(text: string, here: string): RuleSet {
     const when = whenRaw ? parseWhen(whenRaw, found) : undefined;
     const action = when && doRaw ? parseDo(doRaw, when, here, found) : undefined;
     if (action?.type === "agent" && action.output && !protect.deny.includes(action.output)) {
-      found.push(`把 ${action.output} 列进 protect.deny，否则 agent 可以替审查者写结论`);
+      found.push(`把 ${action.output} 列进 protect.deny，否则 agent 可以绕过审查直接写它`);
     }
     out.push(...found.map((p) => `${key}：${p}`));
     if (when && action && found.length === 0) rules.push({ id, when, do: action, note: notes[index] ?? "" });

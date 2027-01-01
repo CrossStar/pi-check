@@ -93,9 +93,8 @@ const MAX_REPAIRS = 1;
 
 export function reviewInstruction(output: string): string {
   return (
-    `按上面的任务独立审查当前项目。你只能读文件，不要尝试修改任何文件。` +
-    `一次列出你发现的全部问题，不要留到下一轮审查。` +
-    `最后一条回复只写审查意见本身，按任务要求的格式；pi-check 会把它交给规则程序生成 ${output}。`
+    `按上面的任务完成工作。你只能读文件，不要尝试修改任何文件。` +
+    `最后一条回复只写任务要求的内容，按任务要求的格式；pi-check 会把它交给规则程序生成 ${output}。`
   );
 }
 
@@ -160,7 +159,7 @@ export interface ReviewOptions {
   vars: Vars;
   signal: AbortSignal;
   reviewer: Reviewer;
-  /** 显示用，例如 "research/audit" */
+  /** 显示用，例如 "<规则集>/<规则>" */
   label: string;
   /** 没有写入 output 时保存原始回复的目录（pi-check 的存储目录中，不在项目里） */
   saveDir: string;

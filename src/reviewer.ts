@@ -26,7 +26,7 @@ export interface ReviewerRequest {
   signal: AbortSignal;
   /** 项目根目录，审查者在这里工作 */
   cwd: string;
-  /** 显示用，例如 "research/audit" */
+  /** 显示用，例如 "<规则集>/<规则>" */
   label: string;
 }
 
