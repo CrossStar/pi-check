@@ -94,6 +94,7 @@ const MAX_REPAIRS = 1;
 export function reviewInstruction(output: string): string {
   return (
     `按上面的任务独立审查当前项目。你只能读文件，不要尝试修改任何文件。` +
+    `一次列出你发现的全部问题，不要留到下一轮审查。` +
     `最后一条回复只写审查意见本身，按任务要求的格式；pi-check 会把它交给规则程序生成 ${output}。`
   );
 }

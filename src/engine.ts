@@ -37,8 +37,6 @@ import { type Initiator, type TaskInfo, Tasks } from "./tasks.ts";
 import { RESERVED_NAMES, type AgentDo, type EventName, type Rule, type RuleSet, type ScriptDo } from "./types.ts";
 
 export const MAX_AGENT_REVIEWS = 3;
-/** 用户每次输入后，后台检查最多唤醒 agent 几次（同一规则的结果与上次唤醒时相同则不再唤醒） */
-export const MAX_WAKES = 3;
 export const EDIT_TOOLS = new Set(["write", "edit"]);
 export const SHELL_TOOLS = new Set(["bash"]);
 const RECENT_LIMIT = 50;
@@ -168,6 +166,14 @@ function runsProgram(words: string[], isTarget: (w: string) => boolean): boolean
   return false;
 }
 
+/** 唤醒 agent 的那一轮的消息：本轮全部问题放在一起，并说明只有这一轮 */
+function roundMessage(parts: string[]): string {
+  return (
+    `${tag} 停下后的检查与审查发现以下问题。这是这次用户输入后唯一的一轮：请一次处理全部问题，` +
+    `处理不了的写明原因告诉用户；之后再有问题，pi-check 只告诉用户，不再让你继续。\n\n${clipAll(parts)}`
+  );
+}
+
 /** agent 直接运行规则程序时的说明：这条规则由谁、在什么时候运行 */
 function directRunReason(f: Found): string {
   const name = f.active.ruleSet.name;
@@ -207,11 +213,12 @@ export class Engine {
   private turnNotices: string[] = [];
   /** 执行前已按远端检查过的工具调用 */
   private remoteCalls = new Set<string>();
-  /** 本轮用户输入后的计数 */
-  private settleContinued = false;
-  private wakes = 0;
-  /** 本轮用户输入后，每条规则上次唤醒 agent 时的结果 */
-  private wokeWith = new Map<string, string>();
+  /**
+   * 用户每次输入后，pi-check 最多让 agent 多做一轮：停下时的检查、后台检查与 agent 发起的审查，
+   * 结果攒在 batch 中，等后台任务全部结束后合成一条消息，一次交给 agent。
+   */
+  private woken = false;
+  private batch: string[] = [];
   private agentReviews = 0;
   private askAllowed = new Set<string>();
   private pendingContext: string[] = [];
@@ -238,6 +245,7 @@ export class Engine {
     this.tasks = new Tasks(() => {
       this.updateStatus();
       this.changed();
+      this.scheduleFlush();
     });
     if (host.remote) {
       this.offRemote = host.remote.onChange((s) => {
@@ -349,9 +357,7 @@ export class Engine {
   beforeAgentStart(fromUser: boolean): string | undefined {
     this.probeRemote();
     if (fromUser) {
-      this.settleContinued = false;
-      this.wakes = 0;
-      this.wokeWith.clear();
+      this.woken = false;
       this.agentReviews = 0;
       this.askAllowed.clear();
     }
@@ -825,17 +831,44 @@ export class Engine {
       // pi -p 跑完就退出，所以停下之前等后台任务结束；结果以 steer 送达，必要时继续
       if (this.host.mode() === "print" || this.host.mode() === "json") await this.tasks.whenIdle();
 
-      if (problems.length === 0) return this.settledResult({ continue: false });
-      if (!this.settleContinued) {
-        this.settleContinued = true;
-        const message = `${tag} 停下前的检查没有通过，请继续修改：\n\n${clipAll(problems)}`;
-        return this.settledResult({ message, continue: true });
+      this.batch.push(...problems);
+      // 后台任务还在运行：先停下，等它们结束后把全部结果合成一条消息
+      if (this.batch.length === 0 || this.tasks.list().length > 0) return this.settledResult({ continue: false });
+      const parts = this.batch;
+      this.batch = [];
+      if (!this.woken) {
+        this.woken = true;
+        return this.settledResult({ message: roundMessage(parts), continue: true });
       }
-      this.tellUser("停下时的检查仍不合格", clipAll(problems), "warning");
+      this.tellUser("停下时的检查仍不合格（本轮已让 agent 多做过一轮，不再要求它继续）", clipAll(parts), "warning");
       return this.settledResult({ continue: false });
     } finally {
       this.inBeforeSettle = false;
+      this.scheduleFlush();
     }
+  }
+
+  /** 后台任务全部结束、agent 已停下时，把攒下的结果一次交给 agent（每次用户输入后最多唤醒一次）。 */
+  private scheduleFlush(): void {
+    // 任务结束时，同一规则合并的重跑在 onChange 之后才启动，所以晚一拍再看
+    setTimeout(() => this.flush(), 0);
+  }
+
+  private flush(): void {
+    if (this.disposed || this.inBeforeSettle || this.batch.length === 0 || this.tasks.list().length > 0) return;
+    const parts = this.batch;
+    this.batch = [];
+    if (!this.host.isIdle()) {
+      this.host.sendToAgent(clipAll(parts.map((p) => `${tag} ${p}`)), { wake: false });
+      return;
+    }
+    if (!this.woken) {
+      this.woken = true;
+      this.host.sendToAgent(roundMessage(parts), { wake: true });
+      return;
+    }
+    this.host.sendToAgent(clipAll(parts.map((p) => `${tag} ${p}`)), { wake: false });
+    this.tellUser("检查与审查的结果（本轮已让 agent 多做过一轮，未唤醒；发一句话让它继续）", clipAll(parts), "warning");
   }
 
   private async settleScope(scope: Scope, problems: string[]): Promise<void> {
@@ -978,43 +1011,28 @@ export class Engine {
     }
     if (res.verdict === "error") return this.reportRuleError(f.key, res);
     if (res.verdict !== "fail") return;
-    const text = `${tag} 后台检查 ${f.key} 发现问题：\n${clip(res.output, PER_RULE_LIMIT)}`;
+    const text = `后台检查 ${f.key} 发现问题：\n${clip(res.output, PER_RULE_LIMIT)}`;
     if (initiator === "timer") {
       // agent 在工作时提醒它，空闲时只告诉用户
-      if (!this.host.isIdle()) this.host.sendToAgent(text, { wake: false });
+      if (!this.host.isIdle()) this.host.sendToAgent(`${tag} ${text}`, { wake: false });
       else this.tellUser(`定时检查 ${f.key} 不合格`, res.output, "warning");
       return;
     }
-    this.deliverToAgent(text, { key: f.key, output: res.output });
+    this.deliverToAgent(text);
   }
 
   /**
-   * 送给 agent：在工作时下一步之前送到；空闲时唤醒它。
-   * - check：后台检查的结果。用户每次输入后最多唤醒 MAX_WAKES 次；同一规则的结果与上次唤醒时相同
-   *   （agent 改不好）时不再唤醒。不唤醒时仍放进上下文，并告诉用户。
-   * - 不带 check：agent 自己请求的结果（它发起的审查完成），总是唤醒；次数已由 MAX_AGENT_REVIEWS 限住。
+   * 送给 agent：在工作时下一步之前送到；停下时（或正在停下）攒进 batch，
+   * 后台任务全部结束后与其他结果合成一条消息，一次唤醒它（见 flush）。
    */
-  private deliverToAgent(text: string, check?: { key: string; output: string }): void {
+  private deliverToAgent(text: string): void {
     if (this.disposed) return;
-    const idle = this.host.isIdle() && !this.inBeforeSettle;
-    if (!idle && !this.inBeforeSettle) {
-      this.host.sendToAgent(text, { wake: false });
+    if (!this.host.isIdle() && !this.inBeforeSettle) {
+      this.host.sendToAgent(`${tag} ${text}`, { wake: false });
       return;
     }
-    if (!check) {
-      this.host.sendToAgent(text, { wake: true });
-      return;
-    }
-    const same = this.wokeWith.get(check.key) === check.output;
-    if (!same && this.wakes < MAX_WAKES) {
-      this.wakes++;
-      this.wokeWith.set(check.key, check.output);
-      this.host.sendToAgent(text, { wake: true });
-      return;
-    }
-    this.host.sendToAgent(text, { wake: false });
-    const why = same ? "结果与上次唤醒时相同，agent 没能改好" : `用户这次输入后已唤醒 ${MAX_WAKES} 次`;
-    this.tellUser(`后台检查的结果（${why}，未唤醒 agent；发一句话让它继续）`, text.replace(`${tag} `, ""), "warning");
+    this.batch.push(text);
+    this.scheduleFlush();
   }
 
   /** 审查所在的位置：本机项目目录，或远端项目（prompt 与 output 在远端，审查者读本机镜像） */
@@ -1063,7 +1081,7 @@ export class Engine {
       return;
     }
     const next = res.status === "written" ? `请读 ${output} 并处理其中的意见。` : res.status === "stale" ? "需要时重新发起审查。" : "";
-    this.deliverToAgent(`${tag} 独立审查 ${f.key}：${res.message}${next ? `\n${next}` : ""}`);
+    this.deliverToAgent(`独立审查 ${f.key}：${res.message}${next ? `\n${next}` : ""}`);
   }
 
   // ── check_run：agent 发起独立审查 ─────────────────────────────────────────
@@ -1888,8 +1906,8 @@ export class Engine {
   }
 
   /** 测试用：当前的计数 */
-  get counters(): { settleContinued: boolean; wakes: number; agentReviews: number } {
-    return { settleContinued: this.settleContinued, wakes: this.wakes, agentReviews: this.agentReviews };
+  get counters(): { woken: boolean; agentReviews: number } {
+    return { woken: this.woken, agentReviews: this.agentReviews };
   }
 
   get running(): TaskInfo[] {
