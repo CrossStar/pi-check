@@ -11,7 +11,7 @@
 import { existsSync } from "node:fs";
 import { join, posix } from "node:path";
 import { randomBytes } from "node:crypto";
-import { buildConfirmView, buildRequestsView, type ConfirmView, quoteArg, type RequestItem, requestCommand, requestsText, ruleSummary, WHEN_TEXT } from "./confirm.ts";
+import { buildConfirmView, buildRequestsView, type ConfirmView, quoteArg, type RequestItem, requestCommand, requestsText, ruleSummary, describeWhen, WHEN_TEXT } from "./confirm.ts";
 import { matchesAny } from "./glob.ts";
 import {
   confirm as confirmRecord,
@@ -148,6 +148,35 @@ const tag = "[pi-check]";
 
 function scopeKey(scope: Scope, name: string, id: string): string {
   return scope.project.host ? `${ruleKey(name, id)}@${scope.project.host}` : ruleKey(name, id);
+}
+
+/** 启动程序的前缀：解释器、uv run、env 等，以及它们的选项 */
+const LAUNCHER = /^(uv|uvx|run|env|exec|time|nohup|bash|sh|zsh|fish|node|deno|bun|python[\d.]*|pypy[\d.]*)$/;
+
+/**
+ * 这段命令是否在运行 isTarget 认出的程序：程序是第一个词，或前面只有启动前缀（解释器、uv run 及其选项）。
+ * `cat rules/x.py`、`grep … rules/x.py` 这类读文件的命令不算。
+ */
+function runsProgram(words: string[], isTarget: (w: string) => boolean): boolean {
+  for (const w of words) {
+    if (isTarget(w)) return true;
+    if (w.startsWith("-") || LAUNCHER.test(w.split("/").pop() ?? w)) continue;
+    return false;
+  }
+  return false;
+}
+
+/** agent 直接运行规则程序时的说明：这条规则由谁、在什么时候运行 */
+function directRunReason(f: Found): string {
+  const name = f.active.ruleSet.name;
+  const id = f.rule.id;
+  if (f.rule.when.event === "manual") {
+    return f.rule.do.type === "agent"
+      ? `这是独立审查 ${name}/${id} 的任务程序，由审查流程调用。发起审查用 check_run（name=${name} id=${id}）。`
+      : `这条命令只能由用户运行：/check ${name} ${id} [参数]。需要时用 check_request 请用户运行，并说明理由。`;
+  }
+  const bg = f.rule.do.type === "script" && f.rule.do.background ? "（后台）" : "";
+  return `这是规则 ${name}/${id} 的程序，由 pi-check 自动运行${bg}：${describeWhen(f.rule)}。结果会送给你，不用手动运行；继续工作即可。`;
 }
 
 function where(scope: Scope): string {
@@ -578,13 +607,8 @@ export class Engine {
   }
 
   private async guardCommand(scope: Scope, command: string, cwd: string): Promise<BlockDecision> {
-    const userOnly = this.userOnlyCommand(command, cwd, scope);
-    if (userOnly) {
-      return {
-        block: true,
-        reason: `${tag} 这条命令只能由用户运行：/check ${userOnly.name} ${userOnly.id} [参数]。需要时请用户运行，并说明理由。`,
-      };
-    }
+    const direct = this.ruleProgramCommand(command, cwd, scope);
+    if (direct) return { block: true, reason: `${tag} ${directRunReason(direct)}` };
     const runs: { f: Found; extra: Partial<Vars> }[] = [];
     for (const f of this.rules(scope, "tool_call")) {
       const when = f.rule.when;
@@ -594,8 +618,13 @@ export class Engine {
     return this.runToolCallRules(runs);
   }
 
-  /** agent 直接运行只由用户执行的命令（manual + script）时，返回对应的规则。 */
-  userOnlyCommand(command: string, cwd: string, scope: Scope | undefined = this.local): { name: string; id: string } | undefined {
+  /**
+   * agent 直接运行规则程序时，返回对应的规则：
+   * - 只由用户执行的规则（manual + script）：按 run 认出（含不在规则文件夹中的程序）；
+   * - 自动运行的规则（其余时机）与独立审查的 prompt 命令：只认规则文件夹中的程序（{here}/…），
+   *   不拦 run 中引用的通用工具（如 ruff、pytest），agent 开发时仍能使用它们。
+   */
+  ruleProgramCommand(command: string, cwd: string, scope: Scope | undefined = this.local): Found | undefined {
     if (!scope) return undefined;
     const site = scope.site;
     const commands = splitCommandWords(command).map(programWords).filter((w) => w.length > 0);
@@ -606,22 +635,24 @@ export class Engine {
       cwds.push(dir);
       if (words[0] === "cd" && words[1] && !words[1].includes("$(…)")) dir = site.realPath(words[1], dir);
     }
-    for (const f of this.rules(scope, "manual")) {
-      if (f.rule.do.type !== "script") continue;
-      const run = f.rule.do.run;
+    const all = [...scope.active.values()].flatMap((active) => active.ruleSet.rules.map((rule) => ({ scope, active, rule, key: scopeKey(scope, active.ruleSet.name, rule.id) })));
+    // 只由用户执行的规则优先：同一个程序既是自动规则又是手动规则时，按更严格的说明
+    const userOnly = (f: Found) => f.rule.when.event === "manual" && f.rule.do.type === "script";
+    for (const f of [...all.filter(userOnly), ...all.filter((f) => !userOnly(f))]) {
+      const run = f.rule.do.type === "script" ? f.rule.do.run : typeof f.rule.do.prompt === "string" ? [] : f.rule.do.prompt;
       const scriptArg = run.find((a) => a.startsWith("{here}/"));
       if (scriptArg) {
         const rel = scriptArg.slice("{here}/".length);
         const targets = new Set(site.ruleDirs(f.active, scope.project).map((d) => site.realPath(join(d, rel), "/")));
         for (const [k, words] of commands.entries()) {
           const at = cwds[k] ?? cwd;
-          if (words.some((w) => !w.includes("$(…)") && targets.has(site.realPath(w, at)))) return { name: f.active.ruleSet.name, id: f.rule.id };
+          if (runsProgram(words, (w) => !w.includes("$(…)") && targets.has(site.realPath(w, at)))) return f;
         }
-      } else {
+      } else if (userOnly(f)) {
         const argv = substitute(run, this.vars(f));
         for (const words of commands) {
           for (let i = 0; i + argv.length <= words.length; i++) {
-            if (argv.every((a, j) => words[i + j] === a)) return { name: f.active.ruleSet.name, id: f.rule.id };
+            if (argv.every((a, j) => words[i + j] === a)) return f;
           }
         }
       }
@@ -1335,7 +1366,7 @@ export class Engine {
 
   /**
    * agent 提交请求：校验后登记，立即返回，不弹出对话框。规则必须是 manual + script
-   * （与 userOnlyCommand 的依据相同：这类规则 agent 不能自己运行）。
+   * （与 ruleProgramCommand 的依据相同：这类规则 agent 不能自己运行）。
    */
   async requestRun(name: string, id: string, args: readonly string[], reason: string): Promise<string> {
     if (this.isChild) return "已拒绝：子 agent 不能提交请求，由主 agent 提交。";

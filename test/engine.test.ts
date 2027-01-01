@@ -194,6 +194,28 @@ describe("保护（验收 2 的路径部分、14）", () => {
     }
     assert.equal(await s.engine.toolCall("bash", { command: "cat rules/decide.mjs" }, s.root), undefined);
   });
+
+  it("agent 直接运行自动规则或审查任务的程序时被拦下，并说明何时自动运行；run 中的通用工具不拦", async () => {
+    const s = setup(
+      toml(
+        "demo",
+        rule("lint", `event = "tool_result"\nedit = ["src/**"]`, `type = "script"\nrun = ["${NODE}", "{here}/rules/lint.mjs", "{files}"]`) +
+          rule("check", `event = "agent_settled"`, `type = "script"\nbackground = true\nrun = ["${NODE}", "{here}/rules/check.mjs"]`) +
+          rule("tests", `event = "agent_settled"`, `type = "script"\nrun = ["${NODE}", "--test"]`) +
+          rule("audit", `event = "manual"`, `type = "agent"\nprompt = ["${NODE}", "{here}/rules/audit.mjs"]\noutput = "review/audit.md"`),
+        `[protect]\ndeny = ["review/audit.md"]`,
+      ),
+      { "rules/lint.mjs": "", "rules/check.mjs": "", "rules/audit.mjs": "" },
+    );
+    await registered(s);
+    const reason = async (cmd: string) => (await s.engine.toolCall("bash", { command: cmd }, s.root))?.reason ?? "";
+    assert.match(await reason(`node ${join(s.check, "rules/lint.mjs")} src/a.py`), /规则 demo\/lint 的程序，由 pi-check 自动运行：编辑 src\/\*\* 之后.*不用手动运行/);
+    assert.match(await reason(`cd ${s.check} && node rules/check.mjs`), /demo\/check 的程序，由 pi-check 自动运行（后台）：agent 停下时/);
+    assert.match(await reason(`node ${join(s.check, "rules/audit.mjs")}`), /独立审查 demo\/audit 的任务程序.*check_run/);
+    // run 中不在规则文件夹里的通用命令：开发时照常使用
+    assert.equal(await reason(`node --test`), "");
+    assert.equal(await reason(`cat ${join(s.check, "rules/lint.mjs")}`), "");
+  });
 });
 
 describe("tool_call 规则", () => {

@@ -118,7 +118,7 @@ export function ruleBody(r: Rule): string {
   return lines.join("\n");
 }
 
-function describeWhen(r: Rule): string {
+export function describeWhen(r: Rule): string {
   const w = r.when;
   switch (w.event) {
     case "tool_call":
