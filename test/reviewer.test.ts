@@ -109,6 +109,16 @@ describe("SubagentReviewer", () => {
     assert.deepEqual(log.consumes, ["agent-1"]);
   });
 
+  it("审查结果写明子 agent 实际用的模型（取自 pi-subagents 的记录）", async () => {
+    const events = bus();
+    const registry = { getRecord: (id: string) => ({ type: REVIEWER_AGENT_TYPE, invocation: { modelId: `vm2api/claude-fable-5-2#${id}` } }) };
+    const r = new SubagentReviewer({ events, fallback: fallback(), mode: () => "tui", registry: () => registry });
+    fakeSubagents(events);
+    events.emit("subagents:ready", {});
+    const reply = await r.run(request());
+    assert.equal(reply.by, "pi-subagents，模型 vm2api/claude-fable-5-2#agent-1");
+  });
+
   it("没有收到 subagents:ready：回退到 pi -p，列表中写明原因", async () => {
     const { r, fb, log } = make({ ready: false });
     assert.match(r.describe(), /^pi -p（pi-subagents 不可用：没有加载 pi-subagents）$/);

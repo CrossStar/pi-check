@@ -82,7 +82,7 @@ export class PiPrintReviewer implements Reviewer {
   }
 
   async run(req: ReviewerRequest): Promise<ReviewerReply> {
-    const by = "pi -p";
+    const by = req.model ? `pi -p，模型 ${req.model}` : "pi -p";
     const argv = [...(this.command ?? piCommand()), ...reviewerArgs(req)];
     const r = await execArgv(argv, {
       cwd: req.cwd,
@@ -186,6 +186,20 @@ export class SubagentReviewer implements Reviewer {
     void this.rpc("subagents:rpc:consume", { agentId: id }, PING_TIMEOUT_MS);
   }
 
+  /** 子 agent 实际用的模型（provider/id）；pi-subagents 在会话建立后记下。拿不到时 undefined */
+  private registryModel(id: string): string | undefined {
+    const reg =
+      this.opts.registry?.() ??
+      ((globalThis as Record<symbol, unknown>)[Symbol.for("pi-subagents:manager")] as
+        | { getRecord(id: string): { invocation?: { modelId?: string } } | undefined }
+        | undefined);
+    try {
+      return (reg?.getRecord(id) as { invocation?: { modelId?: string } } | undefined)?.invocation?.modelId;
+    } catch {
+      return undefined;
+    }
+  }
+
   private registryType(id: string): string | undefined {
     const reg =
       this.opts.registry?.() ??
@@ -200,7 +214,7 @@ export class SubagentReviewer implements Reviewer {
   }
 
   async run(req: ReviewerRequest): Promise<ReviewerReply> {
-    const by = "pi-subagents";
+    let by = "pi-subagents";
     const why = this.unavailable(req);
     if (why) return this.fall(req, why);
     const ping = await this.rpc("subagents:rpc:ping", {}, PING_TIMEOUT_MS);
@@ -298,6 +312,8 @@ export class SubagentReviewer implements Reviewer {
           ? { ok: false, reason: "aborted", error: "已停止", by }
           : { ok: false, reason: "timeout", error: "超时", by };
       }
+      const model = this.registryModel(id);
+      if (model) by = `pi-subagents，模型 ${model}`;
       const text = (outcome.result ?? "").trim();
       if (outcome.status === "completed" || outcome.status === "steered") {
         if (text) return { ok: true, text, by };

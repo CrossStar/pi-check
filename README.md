@@ -51,6 +51,13 @@ pi --no-extensions -e ./extensions/index.ts
 
 注册记录与快照放在 pi 的配置目录 `<agentDir>/pi-check/` 中，不放进项目；同一仓库的多个 worktree 共用注册，检查结果各自记录。
 
+审查用的模型，按优先级：
+1. 规则的 `model` 字段（`check.toml` 中 `type = "agent"` 的规则），例如 `model = "vm2api/claude-opus-5-5"`；
+2. `pi-check-reviewer` 类型的默认模型：在 `~/.pi/agent/agents/pi-check-reviewer.md`（pi-subagents 的全局 agent 目录）放一份同名文件并写 `model:`，覆盖包中的定义（其余字段应保持与包中一致，尤其是只读的 `tools`）；
+3. 主会话的模型。
+
+审查完成的通知写明实际用的模型，例如「审查者：pi-subagents，模型 vm2api/claude-fable-5-2」。
+
 ### 远端项目（与 pi-ssh 的关系）
 
 [pi-ssh](https://github.com/CrossStar/pi-ssh) 用同名工具覆盖 read、write、edit、bash 等，连上主机后工具在远端执行，结果带 `details.sshHost`。pi-check 不导入 pi-ssh 的代码，只消费 `pi.events` 上的中立协议；任何插件实现了这个协议都可以：
