@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- check/ 文件夹的路径可以用 ~ 开头：/check 的参数和 check_register 的参数都不经过 shell，由插件展开。
 - 用户级规则集：`/check global add <check 文件夹>` 由用户登记、确认一次，对所有项目生效（含远端与没有信任的项目），agent 不必注册；`/check global remove <name>` 移除。`global` 成为保留字。
 - 插件不再规定审查的内容：去掉审查者指令中的「一次列出全部问题」（由 skill 的任务写明），指令与提示改为中性措辞；新增测试，插件代码中不得出现具体 skill 的名字、文件与写法。
 - 定时的 agent 规则（timer + changed）：审查写入或仍然有效时记下基线，所查文件不变就不再启动；仍然有效时不通知用户。

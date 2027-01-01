@@ -161,6 +161,20 @@ describe("用户级规则集", () => {
     assert.equal(await s.engine.turnEnd(), undefined);
   });
 
+  it("路径可以用 ~ 开头（/check 的参数不经过 shell）", async () => {
+    const s = setup(rules(), { "rules/lint.mjs": LINT_JS });
+    const home = process.env.HOME;
+    process.env.HOME = s.skill; // os.homedir() 读 HOME
+    try {
+      await s.engine.start(s.root, "startup");
+      s.host.answers.push("确认生效");
+      await s.engine.command("global add ~/check");
+      assert.ok(s.host.notes.some((n) => /已生效（用户级/.test(n.text)), JSON.stringify(s.host.notes));
+    } finally {
+      process.env.HOME = home;
+    }
+  });
+
   it("要写进项目的规则集（copy_to_project）不能作为用户级", async () => {
     const s = setup(`version = 1\nname = "proj"\ncopy_to_project = true\n` + lint(`event = "tool_result"\nedit = ["src/**"]`), { "rules/lint.mjs": LINT_JS });
     await s.engine.start(s.root, "startup");

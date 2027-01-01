@@ -8,6 +8,7 @@
  */
 
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { ConfigError, loadRuleSet } from "./config.ts";
 import { diffDigests, digestFolder, excludeTests, listFolder, type Project, realPath } from "./project.ts";
@@ -30,7 +31,9 @@ export type CopyState = { kind: "none" } | { kind: "same" } | { kind: "differs";
 
 /** 找到 check/ 文件夹：给的是 check/ 本身，或包含 check/ 的 skill 文件夹。 */
 export function resolveCheckDir(path: string, cwd: string): string | undefined {
-  const abs = realPath(path, cwd);
+  // 用户在 /check 中输入、agent 在 check_register 中给的路径都不经过 shell，~ 要自己展开
+  const expanded = path === "~" ? homedir() : path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+  const abs = realPath(expanded, cwd);
   if (existsSync(join(abs, "check.toml"))) return abs;
   if (existsSync(join(abs, "check", "check.toml"))) return join(abs, "check");
   return undefined;
