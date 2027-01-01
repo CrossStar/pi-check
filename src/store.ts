@@ -2,7 +2,7 @@
  * 注册记录、快照与检查结果的存储。都放在 pi 的配置目录中，不放进项目（设计 §2）：
  *
  *   <agentDir>/pi-check/
- *     registry.json             仓库 → 规则集 → 已确认的快照、等待确认的改动
+ *     registry.json             仓库 → 规则集 → 已确认的快照、等待确认的改动；用户级规则集在键 USER_KEY 下
  *     snapshots/<hash>/         确认时 check/ 文件夹的完整副本，规则从这里运行
  *     state/<worktree>.json     每个 worktree 的检查结果：上次通过时的文件指纹、未完成的后台任务
  *     locks/<worktree>.review   每个 worktree 同时只有一个审查
@@ -22,8 +22,13 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 
+/** 注册表中用户级规则集的键：对所有项目生效。不会与项目的键（绝对路径或 ssh://）冲突。 */
+export const USER_KEY = "@user";
+
 export interface RuleSetRecord {
   name: string;
+  /** 用户级：对所有项目生效，由用户用 /check global add 登记（读取时补上，不写入） */
+  user?: boolean;
   /** skill 中 check/ 文件夹的真实路径 */
   source: string;
   /** 已确认的快照；undefined 表示从未确认 */

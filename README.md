@@ -14,7 +14,7 @@ pi install git:github.com/CrossStar/pi-check
 pi --no-extensions -e ./extensions/index.ts
 ```
 
-需要 Node 22.18 以上（直接运行 TypeScript）。没有注册规则的项目，行为与没装插件时完全一样。
+需要 Node 22.18 以上（直接运行 TypeScript）。用户没有登记任何规则时，行为与没装插件时完全一样。
 
 ## 使用
 
@@ -27,8 +27,16 @@ pi --no-extensions -e ./extensions/index.ts
 | 用户 | `/check requests` | 处理 agent 的请求：运行、改参数后运行、拒绝或以后再说 |
 | 用户 | `/check confirm <name>` | 确认改动后的规则 |
 | 用户 | `/check remove <name>` | 移除规则 |
+| 用户 | `/check global add <check 文件夹>` | 登记用户级规则集：确认一次，对所有项目生效 |
+| 用户 | `/check global remove <name>` | 移除用户级规则集 |
 | 用户 | `/check stop <name> <id>` | 停止后台任务 |
 | 用户 | `/check <name> <id> [参数]` | 运行 manual 规则 |
+
+### 项目规则集与用户级规则集
+
+- **项目规则集**：agent 按 skill 调用 `check_register` 注册到当前项目，用户在这个项目中确认。规则依赖项目的结构时用它；`copy_to_project = true` 的只能是项目规则集。只在 pi 已信任的项目中生效。
+- **用户级规则集**：用户自己用 `/check global add` 登记，确认一次，对所有项目生效（本机与远端都一样），agent 不必注册；agent 仍调用 `check_register` 时直接返回「已生效（用户级）」。适合不依赖项目的个人约定，例如脚本的日志格式。在没有信任的项目中也生效：这是用户主动登记的，规则程序从快照运行，不运行项目里的代码。
+- 规则集不能自己声明为用户级，只能由用户登记，skill 无法借此扩大作用范围。同名时项目的优先。skill 有改动时，旧规则继续生效，用户确认一次后所有项目用新内容。登记为用户级时，各项目中同一来源的注册会被去掉。
 
 其他插件可以监听 `pi-check:ready`、`pi-check:settled`、`pi-check:attention`。
 

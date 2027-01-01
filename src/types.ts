@@ -56,5 +56,5 @@ export interface RuleSet {
   here: string;
 }
 
-export const RESERVED_NAMES = new Set(["confirm", "remove", "stop", "requests"]);
+export const RESERVED_NAMES = new Set(["confirm", "remove", "stop", "requests", "global"]);
 export const REVIEW_TOOLS_DEFAULT = ["read", "grep", "find", "ls"];

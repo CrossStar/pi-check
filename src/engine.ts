@@ -15,10 +15,12 @@ import { buildConfirmView, buildRequestsView, type ConfirmView, quoteArg, type R
 import { matchesAny } from "./glob.ts";
 import {
   confirm as confirmRecord,
+  dropProjectCopies,
   inspectSource,
   loadActive,
   projectCopyDir,
   recordPending,
+  recordsFor,
   removeRecord,
   resolveCheckDir,
   sourceState,
@@ -26,6 +28,7 @@ import {
 } from "./registry.ts";
 import { nextCron, parseCron } from "./cron.ts";
 import { detectProject, isInside, type Project, projectRelative, realPath } from "./project.ts";
+import { USER_KEY } from "./store.ts";
 import { type DirInfo, type Remote, RemoteError, RemoteSite, remoteProject, REMOTE_CACHE } from "./remote.ts";
 import { checkStillValid, localReviewIO, runReview, type ReviewIO, type ReviewResult } from "./review.ts";
 import { PiPrintReviewer, type Reviewer } from "./reviewer.ts";
@@ -324,11 +327,17 @@ export class Engine {
     for (const scope of this.remoteScopes.values()) this.loadScope(scope);
   }
 
+  /** 一个项目上的全部规则集：用户级的加上项目自己的。 */
+  private records(scope: Scope): Record<string, RuleSetRecord> {
+    return recordsFor(this.store, scope.project.repoKey);
+  }
+
   private loadScope(scope: Scope): void {
     scope.active.clear();
-    if (!this.host.isProjectTrusted()) return;
-    for (const record of Object.values(this.store.repo(scope.project.repoKey))) {
-      if (!record.confirmed) continue;
+    // 用户级规则集是用户自己登记、对所有项目生效的，在没有信任的项目中也生效；项目的只在信任的项目中生效
+    const trusted = this.host.isProjectTrusted();
+    for (const record of Object.values(this.records(scope))) {
+      if (!record.confirmed || (!record.user && !trusted)) continue;
       const loaded = loadActive(this.store, record);
       if ("problem" in loaded) this.tellUser(`规则集 ${record.name} 无法加载`, loaded.problem, "error");
       else scope.active.set(record.name, loaded);
@@ -336,7 +345,7 @@ export class Engine {
   }
 
   private hasRecords(scope: Scope | undefined): boolean {
-    return !!scope && Object.keys(this.store.repo(scope.project.repoKey)).length > 0;
+    return !!scope && Object.keys(this.records(scope)).length > 0;
   }
 
   shutdown(): void {
@@ -413,7 +422,8 @@ export class Engine {
   /** 这台主机上有没有注册过规则集。没有时远端操作什么都不做，也不发请求。 */
   private hostHasRecords(host: string): boolean {
     const prefix = `ssh://${host}/`;
-    return Object.keys(this.store.readRegistry().repos).some((k) => k.startsWith(prefix));
+    const repos = this.store.readRegistry().repos;
+    return Object.keys(repos[USER_KEY] ?? {}).length > 0 || Object.keys(repos).some((k) => k.startsWith(prefix));
   }
 
   private remoteScope(project: Project, site: RemoteSite): Scope {
@@ -538,7 +548,7 @@ export class Engine {
     if (isInside(abs, this.store.root)) {
       return { block: true, reason: `${tag} ${path} 是 pi-check 的注册记录或规则快照，只能由用户通过 /check 修改。` };
     }
-    for (const record of Object.values(this.store.repo(scope.project.repoKey))) {
+    for (const record of Object.values(this.records(scope))) {
       if (isInside(abs, record.source)) {
         return {
           block: true,
@@ -1130,6 +1140,7 @@ export class Engine {
     if (!first) return this.showOverview();
     if (first === "confirm") return void (await this.confirmCommand(second));
     if (first === "remove") return this.removeCommand(second);
+    if (first === "global") return this.globalCommand(second, rest);
     if (first === "stop") return this.stopCommand(second, rest[0]);
     if (first === "requests" && !second) return this.requestsCommand();
     if (!second) return this.showOverview(first);
@@ -1139,7 +1150,7 @@ export class Engine {
   /** 用户命令作用的项目：连上远端且远端项目注册了这个名字（或不指定名字）时是远端项目，否则本机。 */
   private async commandScope(name?: string): Promise<Scope | undefined> {
     const { scope } = await this.cwdScope();
-    if (scope && (!name || this.store.repo(scope.project.repoKey)[name])) return scope;
+    if (scope && (!name || this.records(scope)[name])) return scope;
     return this.local;
   }
 
@@ -1199,7 +1210,7 @@ export class Engine {
     if (conn && error) add({ label: "远端", when: conn.host, summary: "求不出远端项目", body: error, attention: true });
 
     for (const scope of scopes) {
-      const records = Object.values(this.store.repo(scope.project.repoKey));
+      const records = Object.values(this.records(scope));
       const place = scope.project.host ? `远端 ${scope.project.host}` : "本机";
       if (records.length === 0) {
         add({ label: "（没有规则）", when: place, summary: "本项目没有注册规则，pi-check 不起作用", body: `项目：${where(scope)}\n\n注册：让 agent 按 skill 调用 check_register。` });
@@ -1211,7 +1222,7 @@ export class Engine {
         const pending = !record.confirmed;
         const changed = !pending && src.kind === "changed";
         const status = pending ? "等待确认" : src.kind === "same" ? "已生效" : src.kind === "missing" ? "已生效，来源不见了" : `skill 有改动（${src.files.length} 个文件）`;
-        const lines = [`状态：${status}`, `项目：${where(scope)}`, `来源：${record.source}`];
+        const lines = [`状态：${status}`, record.user ? "用户级：对所有项目生效，本机与远端都一样" : `项目：${where(scope)}`, `来源：${record.source}`];
         if (a) {
           lines.push("", "规则：");
           for (const r of a.ruleSet.rules) lines.push(`  • ${r.id}　${WHEN_TEXT[r.when.event]}${r.do.type === "agent" ? " · 审查" : r.do.background ? " · 后台" : ""}　${ruleSummary(r)}`);
@@ -1231,7 +1242,7 @@ export class Engine {
         add(
           {
             label: record.name,
-            when: place,
+            when: record.user ? "用户级" : place,
             summary: a ? `${status} · ${a.ruleSet.rules.length} 条规则${a.ruleSet.protect.deny.length + a.ruleSet.protect.ask.length ? ` · ${a.ruleSet.protect.deny.length + a.ruleSet.protect.ask.length} 处保护` : ""}` : status,
             body: lines.join("\n"),
             ...(pending || changed ? { attention: true } : {}),
@@ -1284,7 +1295,7 @@ export class Engine {
     scopes.push(this.local);
     if (conn && error) lines.push(`远端 ${conn.host} 已连接，但求不出远端项目：${error}`);
     for (const scope of scopes) {
-      const records = Object.values(this.store.repo(scope.project.repoKey)).filter((r) => !only || r.name === only);
+      const records = Object.values(this.records(scope)).filter((r) => !only || r.name === only);
       if (scopes.length > 1 || scope.project.host) lines.push(`【${scope.project.host ? "远端" : "本机"}】${where(scope)}`);
       if (records.length === 0) {
         lines.push(only ? `没有名为 ${only} 的规则集。` : "本项目没有注册规则，pi-check 不起作用。");
@@ -1346,7 +1357,7 @@ export class Engine {
       return "缺少名字";
     }
     const scope = (await this.commandScope(name)) as Scope;
-    const record = this.store.repo(scope.project.repoKey)[name];
+    const record = this.records(scope)[name];
     if (!record) {
       this.host.notify(`没有名为 ${name} 的规则集`, "warning");
       return "没有这个规则集";
@@ -1359,7 +1370,10 @@ export class Engine {
   private async removeCommand(name: string | undefined): Promise<void> {
     if (!this.local || !name) return this.host.notify("用法：/check remove <name>", "warning");
     const scope = (await this.commandScope(name)) as Scope;
-    if (!removeRecord(this.store, scope.project, name)) return this.host.notify(`没有名为 ${name} 的规则集`, "warning");
+    if (this.records(scope)[name]?.user && !this.store.repo(scope.project.repoKey)[name]) {
+      return this.host.notify(`${name} 是用户级规则集，对所有项目生效；移除用 /check global remove ${name}`, "warning");
+    }
+    if (!removeRecord(this.store, scope.project.repoKey, name)) return this.host.notify(`没有名为 ${name} 的规则集`, "warning");
     this.tasks.stop((t) => t.key === `${name}` || t.key.startsWith(`${name}/`));
     this.restartRules();
     this.host.notify(`已移除规则集 ${name}${scope.project.host ? `（${where(scope)}）` : ""}。项目中的 checks/${name}/ 副本（如有）保持不变。`, "info");
@@ -1547,6 +1561,15 @@ export class Engine {
   async register(path: string, cwd: string): Promise<string> {
     if (this.isChild) return "已拒绝：子 agent 不能注册规则。";
     if (!this.local) this.setLocal(detectProject(cwd));
+    const userDir = resolveCheckDir(path, cwd);
+    const user = userDir ? Object.values(this.store.repo(USER_KEY)).find((r) => r.source === userDir) : undefined;
+    if (user) {
+      // 用户已把它登记为用户级，对所有项目生效（含远端与没有信任的项目）：agent 不必注册
+      const same = user.confirmed && sourceState(user).kind === "same";
+      return same
+        ? `已生效（用户级，对所有项目生效，不必注册）：规则集 ${user.name}。`
+        : `已生效（用户级）：规则集 ${user.name} 的 skill 有改动，旧规则继续生效，等用户运行 /check confirm ${user.name}。`;
+    }
     if (!this.host.isProjectTrusted()) return "已拒绝：pi-check 只在 pi 已信任的项目中可用。请用户先用 /trust 信任本项目。";
     // 连上远端时注册到当前远端 cwd 对应的远端项目
     let scope = this.local as Scope;
@@ -1564,7 +1587,7 @@ export class Engine {
     const name = inspected.ruleSet.name;
     if (RESERVED_NAMES.has(name)) return `字段有误：${name} 是保留字。`;
     const at = scope.project.host ? `（${where(scope)}）` : "";
-    const existing = this.store.repo(scope.project.repoKey)[name];
+    const existing = this.records(scope)[name];
     if (existing?.confirmed && existing.source === dir) {
       const src = sourceState(existing);
       const copy = await this.copyNote(scope, existing);
@@ -1573,9 +1596,9 @@ export class Engine {
         return `等待确认${at}：规则有改动，旧规则继续生效。请用户运行 /check confirm ${name}。${copy}`;
       }
     }
-    if (!existing?.confirmed || existing.source !== dir) recordPending(this.store, scope.project, dir, inspected.ruleSet);
+    if (!existing?.confirmed || existing.source !== dir) recordPending(this.store, scope.project.repoKey, dir, inspected.ruleSet);
     if (!this.host.hasUI()) return `等待确认${at}：请用户运行 /check confirm ${name} 后规则才生效。`;
-    const record = this.store.repo(scope.project.repoKey)[name] as RuleSetRecord;
+    const record = this.records(scope)[name] as RuleSetRecord;
     return this.reviewAndConfirm(scope, dir, existing?.source === dir ? record : { ...record, source: dir });
   }
 
@@ -1590,11 +1613,13 @@ export class Engine {
     if (src?.kind === "same") return `已生效${at}：${this.summary(rs)}`;
     const changedFiles = src?.kind === "changed" ? src.files : undefined;
     const replacing = record.confirmed && record.source !== dir ? record.source : undefined;
-    const ok = await this.host.confirmRuleSet(buildConfirmView(rs, project.host ? `${dir}\n生效于 ${where(scope)}` : dir, { changedFiles, replacing }));
+    const place = record.user ? `${dir}\n用户级：对所有项目生效，本机与远端都一样` : project.host ? `${dir}\n生效于 ${where(scope)}` : dir;
+    const ok = await this.host.confirmRuleSet(buildConfirmView(rs, place, { changedFiles, replacing }));
     if (!ok) {
       return record.confirmed ? `已拒绝：用户没有确认改动，旧规则继续生效。` : `已拒绝：用户没有确认，规则不生效。`;
     }
-    const confirmed = confirmRecord(this.store, project, dir, rs);
+    if (record.user && rs.copyToProject) return "已拒绝：用户级规则集不能写进项目（copy_to_project = true），请把它注册到项目上。";
+    const confirmed = confirmRecord(this.store, record.user ? USER_KEY : project.repoKey, dir, rs);
     let copyNote = "";
     if (confirmed.copyToProject) {
       try {
@@ -1607,8 +1632,36 @@ export class Engine {
         copyNote = `\n注意：项目副本 checks/${rs.name}/ 没能写入（${(error as Error).message}）。需要时请用户重新运行 /check confirm ${rs.name}。`;
       }
     }
+    if (record.user) {
+      const dropped = dropProjectCopies(this.store, rs.name, dir);
+      if (dropped) copyNote += `\n已从 ${dropped} 个项目的注册中去掉同一来源的 ${rs.name}，改由用户级生效。`;
+    }
     this.restartRules();
-    return `已生效${at}：${this.summary(rs)}${copyNote}`;
+    return `已生效${record.user ? "（用户级，对所有项目生效）" : at}：${this.summary(rs)}${copyNote}`;
+  }
+
+  /** /check global add <check 文件夹> | remove <name>：用户级规则集，对所有项目生效。只由用户运行。 */
+  private async globalCommand(sub: string | undefined, rest: string[]): Promise<void> {
+    const usage = "用法：/check global add <skill 的 check/ 文件夹> | /check global remove <name>";
+    if (sub === "remove" && rest[0]) {
+      const name = rest[0];
+      if (!removeRecord(this.store, USER_KEY, name)) return this.host.notify(`没有名为 ${name} 的用户级规则集`, "warning");
+      this.tasks.stop((t) => t.key.startsWith(`${name}/`));
+      this.restartRules();
+      return this.host.notify(`已移除用户级规则集 ${name}。`, "info");
+    }
+    if (sub !== "add" || !rest[0]) return this.host.notify(usage, "warning");
+    if (!this.local) return this.host.notify("pi-check：还没有项目", "warning");
+    const dir = resolveCheckDir(rest[0], this.local.project.root);
+    if (!dir) return this.host.notify(`${rest[0]} 中找不到 check.toml`, "warning");
+    const inspected = inspectSource(dir);
+    if ("problems" in inspected) return this.host.notify(`字段有误，没有登记：\n${inspected.problems.join("\n")}`, "warning");
+    const rs = inspected.ruleSet;
+    if (rs.copyToProject) return this.host.notify(`规则集 ${rs.name} 要写进项目（copy_to_project = true），不能作为用户级；请让 agent 注册到项目上。`, "warning");
+    const existing = this.store.repo(USER_KEY)[rs.name];
+    const record: RuleSetRecord = existing ? { ...existing, user: true } : { name: rs.name, source: dir, copyToProject: false, user: true };
+    const result = await this.reviewAndConfirm(this.local, dir, existing?.source === dir ? record : { ...record, source: dir });
+    this.host.notify(result, result.startsWith("已生效") ? "info" : "warning");
   }
 
   private async copyNote(scope: Scope, record: RuleSetRecord): Promise<string> {
@@ -1662,7 +1715,7 @@ export class Engine {
 
   private async reportStaleness(scope: Scope): Promise<void> {
     const at = scope.project.host ? `（${where(scope)}）` : "";
-    for (const record of Object.values(this.store.repo(scope.project.repoKey))) {
+    for (const record of Object.values(this.records(scope))) {
       if (!record.confirmed) {
         this.tellUser(`规则集 ${record.name} 等待确认${at}`, `运行 /check confirm ${record.name} 后生效。`, "info");
         continue;

@@ -104,6 +104,73 @@ describe("注册与确认（验收 1、4）", () => {
   });
 });
 
+describe("用户级规则集", () => {
+  const rules = () => toml("logging", lint(`event = "tool_result"\nedit = ["src/**"]`));
+
+  it("用户用 /check global add 登记并确认一次，所有项目都生效，agent 不必注册；没有信任的项目中也生效", async () => {
+    const s = setup(rules(), { "rules/lint.mjs": LINT_JS });
+    await s.engine.start(s.root, "startup");
+    s.host.answers.push("确认生效");
+    await s.engine.command(`global add ${s.check}`);
+    assert.match(s.host.selects[0] ?? "", /用户级：对所有项目生效/);
+    assert.ok(s.host.notes.some((n) => /已生效（用户级/.test(n.text)));
+
+    // 另一个项目：没有注册，也没有信任
+    const other = setup(toml("other", ""));
+    other.host.trusted = false;
+    const e2 = new Engine(other.host, s.store);
+    await e2.start(other.root, "startup");
+    write(other.root, "src/a.py", "BAD");
+    e2.toolResult("write", { path: "src/a.py" }, false, other.root);
+    assert.match((await e2.turnEnd()) ?? "", /logging\/lint 发现问题/);
+    // agent 照 skill 调用 check_register：直接说明已生效，不弹确认
+    assert.match(await e2.register(s.check, other.root), /^已生效（用户级，对所有项目生效，不必注册）/);
+    assert.equal(other.host.selects.length, 0);
+  });
+
+  it("skill 改了：旧规则继续生效，确认一次后所有项目用新内容", async () => {
+    const s = setup(rules(), { "rules/lint.mjs": LINT_JS });
+    await s.engine.start(s.root, "startup");
+    s.host.answers.push("确认生效");
+    await s.engine.command(`global add ${s.check}`);
+    write(s.check, "rules/lint.mjs", `console.log("新规则不合格"); process.exit(3);\n`);
+    const e2 = new Engine(s.host, s.store);
+    await e2.start(s.root, "startup");
+    assert.ok(s.host.entries.some((e) => /skill 有改动，尚未确认/.test(e.title)));
+    write(s.root, "src/a.py", "ok");
+    e2.toolResult("write", { path: "src/a.py" }, false, s.root);
+    assert.equal(await e2.turnEnd(), undefined, "确认前仍是旧规则");
+    s.host.answers.push("确认生效");
+    assert.match(await e2.confirmCommand("logging"), /^已生效（用户级/);
+    write(s.root, "src/a.py", "ok2");
+    e2.toolResult("write", { path: "src/a.py" }, false, s.root);
+    assert.match((await e2.turnEnd()) ?? "", /新规则不合格/);
+  });
+
+  it("项目中已注册的同一来源改为用户级后从项目中去掉；/check global remove 后不再生效", async () => {
+    const s = setup(rules(), { "rules/lint.mjs": LINT_JS });
+    await registered(s);
+    assert.ok(s.store.repo(s.store.readRegistry() && Object.keys(s.store.readRegistry().repos)[0] as string).logging);
+    s.host.answers.push("确认生效");
+    await s.engine.command(`global add ${s.check}`);
+    const keys = Object.entries(s.store.readRegistry().repos).filter(([, r]) => r.logging).map(([k]) => k);
+    assert.deepEqual(keys, ["@user"]);
+    await s.engine.command("global remove logging");
+    write(s.root, "src/a.py", "BAD");
+    s.engine.toolResult("write", { path: "src/a.py" }, false, s.root);
+    assert.equal(await s.engine.turnEnd(), undefined);
+  });
+
+  it("要写进项目的规则集（copy_to_project）不能作为用户级", async () => {
+    const s = setup(`version = 1\nname = "proj"\ncopy_to_project = true\n` + lint(`event = "tool_result"\nedit = ["src/**"]`), { "rules/lint.mjs": LINT_JS });
+    await s.engine.start(s.root, "startup");
+    await s.engine.command(`global add ${s.check}`);
+    assert.ok(s.host.notes.some((n) => /不能作为用户级/.test(n.text)));
+    assert.equal(s.host.selects.length, 0);
+    assert.equal(s.store.readRegistry().repos["@user"], undefined);
+  });
+});
+
 describe("项目副本", () => {
   const body = (extra = "") =>
     toml("research", lint(`event = "tool_result"\nedit = ["src/**"]`), `copy_to_project = true\n${extra}`);

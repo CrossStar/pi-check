@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync, re
 import { dirname, join } from "node:path";
 import { ConfigError, loadRuleSet } from "./config.ts";
 import { diffDigests, digestFolder, excludeTests, listFolder, type Project, realPath } from "./project.ts";
-import type { RuleSetRecord, Store } from "./store.ts";
+import { type RuleSetRecord, type Store, USER_KEY } from "./store.ts";
 import type { RuleSet } from "./types.ts";
 
 export interface Active {
@@ -99,7 +99,7 @@ export function inspectSource(dir: string): { ruleSet: RuleSet } | { problems: s
 }
 
 /** 确认：保存快照，更新注册记录。返回新的记录。 */
-export function confirm(store: Store, project: Project, source: string, ruleSet: RuleSet): RuleSetRecord {
+export function confirm(store: Store, key: string, source: string, ruleSet: RuleSet): RuleSetRecord {
   const digest = digestFolder(source);
   store.saveSnapshot(source, digest.hash);
   const record: RuleSetRecord = {
@@ -109,32 +109,57 @@ export function confirm(store: Store, project: Project, source: string, ruleSet:
     confirmed: { hash: digest.hash, at: new Date().toISOString(), files: digest.files },
   };
   store.updateRegistry((r) => {
-    r.repos[project.repoKey] ??= {};
-    (r.repos[project.repoKey] as Record<string, RuleSetRecord>)[ruleSet.name] = record;
+    r.repos[key] ??= {};
+    (r.repos[key] as Record<string, RuleSetRecord>)[ruleSet.name] = record;
   });
-  return record;
+  return key === USER_KEY ? { ...record, user: true } : record;
 }
 
 /** 记下等待确认的注册（还没有快照，不生效）。已有确认过的版本时不改动。 */
-export function recordPending(store: Store, project: Project, source: string, ruleSet: RuleSet): void {
+export function recordPending(store: Store, key: string, source: string, ruleSet: RuleSet): void {
   store.updateRegistry((r) => {
-    const repo = (r.repos[project.repoKey] ??= {});
+    const repo = (r.repos[key] ??= {});
     const existing = repo[ruleSet.name];
     if (existing?.confirmed && existing.source === source) return;
     repo[ruleSet.name] = { name: ruleSet.name, source, copyToProject: ruleSet.copyToProject };
   });
 }
 
-export function removeRecord(store: Store, project: Project, name: string): boolean {
+export function removeRecord(store: Store, key: string, name: string): boolean {
   let found = false;
   store.updateRegistry((r) => {
-    const repo = r.repos[project.repoKey];
+    const repo = r.repos[key];
     if (repo && name in repo) {
       delete repo[name];
       found = true;
     }
   });
   return found;
+}
+
+/**
+ * 一个项目上的全部规则集：用户级的加上项目自己的。同名时项目的优先。
+ * 用户级的记录带 user: true，修改时写回 USER_KEY。
+ */
+export function recordsFor(store: Store, repoKey: string): Record<string, RuleSetRecord> {
+  const r = store.readRegistry().repos;
+  const user = Object.fromEntries(Object.entries(r[USER_KEY] ?? {}).map(([n, rec]) => [n, { ...rec, user: true }]));
+  return { ...user, ...(r[repoKey] ?? {}) };
+}
+
+/** 把用户级规则集的同一来源从各项目的注册中去掉（改为用户级后，项目中的那份多余了）。返回去掉的项目数。 */
+export function dropProjectCopies(store: Store, name: string, source: string): number {
+  let n = 0;
+  store.updateRegistry((r) => {
+    for (const [key, repo] of Object.entries(r.repos)) {
+      if (key === USER_KEY) continue;
+      if (repo[name]?.source === source) {
+        delete repo[name];
+        n++;
+      }
+    }
+  });
+  return n;
 }
 
 /** 从快照加载一个已确认的规则集。快照损坏时返回问题。 */
