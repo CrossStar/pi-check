@@ -4,7 +4,8 @@
  */
 
 import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
-import { type Component, Input, type TUI, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { type Component, Input, type TUI, type TuiMouseEvent, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { cell, footer, fullRow, type KeyHint, panelHeight, rule, titleBar } from "./panel-view.ts";
 import type { ConfirmView } from "../src/confirm.ts";
 import type { OverviewChoice, OverviewLive, RequestChoice } from "../src/engine.ts";
 
@@ -73,8 +74,10 @@ abstract class ListDetailComponent implements Component {
   protected abstract title(): string;
   /** 来源行（未上色） */
   protected abstract subtitle(): string;
-  /** 底部的行（已上色），在分隔线之下 */
-  protected abstract footer(): string[];
+  /** 按键提示之上的额外行（已上色），如输入框；默认没有 */
+  protected footer(): string[] {
+    return [];
+  }
 
   invalidate(): void {
     this.cache = undefined;
@@ -99,59 +102,87 @@ abstract class ListDetailComponent implements Component {
     return Math.max(1, this.detailPageSize - 1);
   }
 
+  /** 底部按键提示的分组（已上色）；子类给出这一界面能做的事 */
+  protected abstract keyGroups(): KeyHint[][];
+
   private layout(width: number, rows: number): string[] {
     const t = this.theme;
     const { view } = this;
-    const rule = t.fg("borderMuted", "─".repeat(width));
-    const head = [this.title(), t.fg("dim", shortenPath(this.subtitle(), width - 5)), rule];
-    const foot = [rule, ...this.footer()];
+    const right = view.badges?.length
+      ? view.badges.map((b) => t.fg(b.tone, b.text)).join(t.fg("dim", " · "))
+      : view.overview
+        ? t.fg("muted", view.overview)
+        : "";
+    const head = [titleBar(t, this.title(), right, width)];
+    const sub = this.subtitle();
+    if (sub) head.push(t.fg("dim", shortenPath(sub, width - 2)));
+    head.push(rule(t, width));
+    const extra = this.footer();
+    const foot = [rule(t, width), ...extra, footer(t, this.keyGroups())];
 
-    // 高度：列表最多占一半，其余给说明；总高不超过终端（留 6 行给 pi 的其他部分）
-    const budget = Math.max(12, rows - 6);
+    const budget = panelHeight(rows);
     const n = view.sections.length;
-    const listRows = Math.min(n, Math.max(3, Math.floor((budget - head.length - foot.length - 1) / 2)));
-    const detailRows = Math.max(3, budget - head.length - foot.length - listRows - 1);
+    const groups = new Set(view.sections.map((x) => x.group).filter(Boolean)).size;
+    const header = view.columns ? 1 : 0;
+    const room = budget - head.length - foot.length - 1; // 1：列表与说明之间的分隔线
+    const listRows = Math.min(n + groups, Math.max(3, Math.floor(room * 0.45) - header));
+    const detailRows = Math.max(3, room - listRows - header);
 
-    // 列表
-    if (this.selected < this.listTop) this.listTop = this.selected;
-    if (this.selected >= this.listTop + listRows) this.listTop = this.selected - listRows + 1;
-    const labelW = Math.min(22, Math.max(...view.sections.map((s) => visibleWidth(s.label))));
-    const whenW = Math.max(...view.sections.map((s) => visibleWidth(s.when ?? "")));
-    const list: string[] = [];
-    for (let i = this.listTop; i < Math.min(n, this.listTop + listRows); i++) {
-      const s = view.sections[i];
-      if (!s) continue;
+    // 列表：状态列、名称、时机或范围、说明
+    const statusW = view.sections.some((x) => x.status) ? Math.max(...view.sections.map((x) => (x.status ? visibleWidth(`${x.status.icon} ${x.status.text}`) : 0))) : 0;
+    const labelW = Math.min(24, Math.max(visibleWidth(view.columns?.[statusW ? 1 : 0] ?? ""), ...view.sections.map((x) => visibleWidth(x.label))));
+    const whenW = Math.min(16, Math.max(visibleWidth(view.columns?.[statusW ? 2 : 1] ?? ""), ...view.sections.map((x) => visibleWidth(x.when ?? ""))));
+    const rowsOut: { line: string; index?: number }[] = [];
+    let lastGroup: string | undefined;
+    view.sections.forEach((x, i) => {
+      if (x.group && x.group !== lastGroup) rowsOut.push({ line: t.fg("dim", `  ${x.group}`) });
+      lastGroup = x.group;
       const on = i === this.selected;
-      const mark = on ? t.fg("accent", "› ") : "  ";
-      const label = pad(truncateToWidth(s.label, labelW), labelW);
-      const when = pad(s.when ?? "", whenW);
-      let line = `${mark}${s.attention ? t.fg("warning", label) : on ? t.bold(label) : label}  ${t.fg("muted", when)}  ${s.summary}`;
-      line = truncateToWidth(line, width);
-      list.push(on ? t.bg("selectedBg", pad(line, width)) : line);
+      const mark = on ? t.fg("accent", "›") : " ";
+      const st = statusW ? `${x.status ? t.fg(x.status.tone, cell(`${x.status.icon} ${x.status.text}`, statusW)) : cell("", statusW)}  ` : "";
+      const label = cell(x.label, labelW);
+      const shownLabel = x.attention && !x.status ? t.fg("warning", label) : on ? t.bold(label) : label;
+      const line = `${mark} ${st}${shownLabel}  ${t.fg("muted", cell(x.when ?? "", whenW))}  ${x.attention ? t.fg("warning", x.summary) : x.summary}`;
+      rowsOut.push({ line: fullRow(t, line, width, on), index: i });
+    });
+    const selRow = Math.max(0, rowsOut.findIndex((r) => r.index === this.selected));
+    if (selRow < this.listTop) this.listTop = Math.max(0, selRow - 1);
+    if (selRow >= this.listTop + listRows) this.listTop = selRow - listRows + 1;
+    this.listTop = Math.min(this.listTop, Math.max(0, rowsOut.length - listRows));
+    const list: string[] = [];
+    if (view.columns) {
+      const c = view.columns;
+      const cols = statusW ? [cell(c[0] ?? "", statusW), cell(c[1] ?? "", labelW), cell(c[2] ?? "", whenW), c[3] ?? ""] : [cell(c[0] ?? "", labelW), cell(c[1] ?? "", whenW), c[2] ?? ""];
+      list.push(t.fg("dim", `  ${cols.join("  ")}`));
     }
-    if (n > listRows) {
-      const more = `  ${this.listTop > 0 ? "↑" : " "}${this.listTop + listRows < n ? "↓" : " "} 第 ${this.selected + 1}/${n} 项`;
-      list.push(t.fg("dim", more));
-    } else {
-      list.push("");
-    }
+    list.push(...rowsOut.slice(this.listTop, this.listTop + listRows).map((r) => r.line));
+    if (rowsOut.length > listRows) list.push(t.fg("dim", `  第 ${this.selected + 1} 项，共 ${n} 项`));
+    else while (list.length < listRows + header) list.push("");
 
-    // 说明
-    const s = view.sections[this.selected];
-    const body = s ? s.body.split("\n").flatMap((l) => (l === "" ? [""] : wrapTextWithAnsi(l, Math.max(10, width - 4)))) : [];
+    // 说明：选中项的全文
+    const x = view.sections[this.selected];
+    const body = x ? x.body.split("\n").flatMap((l) => (l === "" ? [""] : wrapTextWithAnsi(l, Math.max(10, width - 4)))) : [];
     const overflow = body.length > detailRows;
     const visible = overflow ? detailRows - 1 : detailRows;
     this.detailPageSize = visible;
     const maxTop = Math.max(0, body.length - visible);
     this.detailTop = Math.min(this.detailTop, maxTop);
-    const shown = body.slice(this.detailTop, this.detailTop + visible).map((l) => `  ${l}`);
+    // 「标签：内容」的标签淡色，与 ao 面板的详情一致
+    const shown = body.slice(this.detailTop, this.detailTop + visible).map((l) => `  ${l.replace(/^([^\s：:•]{1,8})：/, (_m, k: string) => `${t.fg("muted", k)}${t.fg("dim", "：")}`)}`);
     while (shown.length < visible) shown.push("");
-    if (overflow) {
-      const pct = Math.round(((this.detailTop + visible) / body.length) * 100);
-      shown.push(t.fg("dim", `  ${this.detailTop > 0 ? "↑ " : ""}${this.detailTop < maxTop ? "↓ PgDn/空格 继续" : "已到末尾"} · ${pct}%`));
-    }
+    if (overflow) shown.push(t.fg("dim", `  第 ${this.detailTop + 1}–${this.detailTop + visible} 行，共 ${body.length} 行 · PgUp PgDn / 空格 / 滚轮 翻页`));
 
-    return [...head, ...list, ...shown, ...foot];
+    // 很矮的终端：从说明的末尾裁掉，保证总高不超过预算，底部按键始终可见
+    const top = [...head, ...list, rule(t, width), ...shown];
+    return [...top.slice(0, Math.max(1, budget - foot.length)), ...foot];
+  }
+
+  /** 滚轮滚动说明 */
+  handleMouse(event: TuiMouseEvent): { handled: boolean } | undefined {
+    if (event.type !== "wheel" || !event.wheelDelta) return undefined;
+    this.detailTop = Math.max(0, this.detailTop + event.wheelDelta * 3);
+    this.redraw();
+    return { handled: true };
   }
 }
 
@@ -168,16 +199,19 @@ export class ConfirmComponent extends ListDetailComponent {
   }
 
   protected title(): string {
-    const t = this.theme;
-    return t.fg("accent", t.bold(`pi-check · 确认规则集 ${this.view.name}`)) + t.fg("muted", `   ${this.view.overview}`);
+    return this.view.title ?? `确认规则集 ${this.view.name}`;
   }
 
   protected subtitle(): string {
     return `来源 ${this.view.source}`;
   }
 
-  protected footer(): string[] {
-    return [this.buttons() + this.theme.fg("dim", "   ↑↓ 选择 · PgUp/PgDn/空格 滚动说明 · Tab 切换 · y/n")];
+  protected override footer(): string[] {
+    return [this.buttons()];
+  }
+
+  protected keyGroups(): KeyHint[][] {
+    return [[["y", "确认生效"], ["n", "拒绝"], ["Tab", "切换按钮"]], [["↑↓", "选择"], ["PgUp/PgDn", "滚动说明"]], [["Esc", "拒绝"]]];
   }
 
   handleInput(data: string): void {
@@ -231,25 +265,28 @@ export class RequestsComponent extends ListDetailComponent {
   }
 
   protected title(): string {
-    const t = this.theme;
-    return t.fg("accent", t.bold("pi-check · 待你决定的请求")) + t.fg("muted", `   ${this.view.overview}`);
+    return this.view.title ?? "待你决定的请求";
   }
 
   protected subtitle(): string {
     return this.view.source;
   }
 
-  protected footer(): string[] {
+  protected override footer(): string[] {
     const t = this.theme;
     if (this.editing) {
       const label = this.view.sections[this.selected]?.label ?? "";
       return [
         t.fg("accent", `参数（/check ${label} <参数>）：`),
         ...this.editing.render(Math.max(20, this.tui.terminal.columns - 2)),
-        t.fg("dim", "Enter 运行 · Esc 返回列表"),
       ];
     }
-    return [t.fg("accent", t.bold("y 运行")) + t.fg("muted", " · e 改参数后运行 · n 拒绝 · Esc 以后再说") + t.fg("dim", "   ↑↓ 选择 · PgUp/PgDn/空格 滚动")];
+    return [];
+  }
+
+  protected keyGroups(): KeyHint[][] {
+    if (this.editing) return [[["Enter", "运行"], ["Esc", "返回列表"]]];
+    return [[["y", "运行"], ["e", "改参数后运行"], ["n", "拒绝"]], [["↑↓", "选择"], ["PgUp/PgDn", "滚动"]], [["Esc", "以后再说"]]];
   }
 
   handleInput(data: string): void {
@@ -319,20 +356,19 @@ export class OverviewComponent extends ListDetailComponent {
   }
 
   protected title(): string {
-    const t = this.theme;
-    const over = this.view.overview ? t.fg("warning", `   ${this.view.overview}`) : t.fg("success", "   ✓ 没有待处理的事");
-    return t.fg("accent", t.bold("pi-check")) + over;
+    return this.view.title ?? "规则与检查";
   }
 
   protected subtitle(): string {
     return this.view.source;
   }
 
-  protected footer(): string[] {
-    const t = this.theme;
-    const acts = this.view.sections[this.selected]?.actions ?? [];
-    const own = acts.map((a) => t.fg("accent", t.bold(a.label))).join(t.fg("muted", " · "));
-    return [(own ? `${own}${t.fg("muted", " · ")}` : "") + t.fg("muted", "Esc 关闭") + t.fg("dim", "   ↑↓ 选择 · PgUp/PgDn/空格 滚动")];
+  protected keyGroups(): KeyHint[][] {
+    const acts = (this.view.sections[this.selected]?.actions ?? []).map((a): KeyHint => {
+      const [k, ...rest] = a.label.split(" ");
+      return [k ?? a.key, rest.join(" ")];
+    });
+    return [acts, [["↑↓", "选择"], ["PgUp/PgDn", "滚动"]], [["Esc", "关闭"]]];
   }
 
   handleInput(data: string): void {
@@ -343,10 +379,6 @@ export class OverviewComponent extends ListDetailComponent {
     const key = k.matches(data, "tui.select.confirm") ? "enter" : data.toLowerCase();
     if (acts.some((a) => a.key === key)) this.done({ index: this.selected, key });
   }
-}
-
-function pad(s: string, w: number): string {
-  return s + " ".repeat(Math.max(0, w - visibleWidth(s)));
 }
 
 function shortenPath(p: string, max: number): string {

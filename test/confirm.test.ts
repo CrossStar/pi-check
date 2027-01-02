@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from "@earendil-works/pi-tui";
+import { panelHeight } from "../extensions/panel-view.ts";
 import { ConfirmComponent } from "../extensions/confirm-view.ts";
 import { buildConfirmView, confirmText, ruleSummary } from "../src/confirm.ts";
 import type { Rule, RuleSet } from "../src/types.ts";
@@ -59,7 +60,7 @@ describe("ConfirmComponent", () => {
     for (const rows of [10, 24, 50]) {
       const { c } = component(rows);
       const lines = c.render(80);
-      assert.ok(lines.length <= Math.max(12, rows - 6), `rows=${rows} 渲染了 ${lines.length} 行`);
+      assert.ok(lines.length <= panelHeight(rows) && lines.length <= Math.max(rows - 4, 16), `rows=${rows} 渲染了 ${lines.length} 行`);
       assert.ok(lines.every((l) => visibleWidth(l) <= 80));
     }
   });

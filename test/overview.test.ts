@@ -38,10 +38,13 @@ describe("/check 面板", () => {
     assert.equal(views.length, 2, "处理完请求后回到面板");
     const first = views[0] as ConfirmView;
     assert.match(first.overview, /待你决定 1/);
-    assert.equal(first.sections[0]?.label, "待你决定 1");
+    assert.equal(first.sections[0]?.label, "1 个请求");
+    assert.equal(first.sections[0]?.group, "待你决定");
+    assert.deepEqual(first.badges?.[0], { text: "⚠ 1 待你决定", tone: "warning" });
     assert.deepEqual(first.sections[0]?.actions?.map((a) => a.key), ["enter"]);
     const rs = first.sections.find((x) => x.label === "research");
-    assert.match(rs?.summary ?? "", /已生效 · 2 条规则 · 1 处保护/);
+    assert.deepEqual(rs?.status, { icon: "✓", text: "已生效", tone: "success" });
+    assert.match(rs?.summary ?? "", /^2 条规则 · 1 处保护$/);
     assert.match(rs?.body ?? "", /approve　手动　批准或否决一项决定[\s\S]*不能编辑：experiments\/\*\*/);
     await until(() => s.host.toAgent.some((m) => /用户批准并运行了/.test(m.text)));
     assert.ok(!s.host.entries.some((e) => /■ research/.test(e.body)), "TUI 中不再写纯文本概览");
@@ -55,19 +58,19 @@ describe("/check 面板", () => {
     s.host.showOverview = async (view, subscribe) => {
       views.push(view);
       if (views.length === 1) {
-        const i = view.sections.findIndex((x) => x.when === "运行中");
+        const i = view.sections.findIndex((x) => x.group === "运行中");
         assert.deepEqual(view.sections[i]?.actions?.map((a) => a.key), ["s"]);
         return { index: i, key: "s" };
       }
       // 第二次打开：订阅更新，等任务结束的内容送到
       const off = subscribe((v) => (live = v));
-      await until(() => !!live?.sections.some((x) => x.label === "最近结果"));
+      await until(() => !!live?.sections.some((x) => x.group === "最近结果" && x.label === "research/slow"));
       off();
       return { action: "close" };
     };
     await s.engine.command("");
     assert.equal(s.engine.running.length, 0);
-    assert.ok(!live?.sections.some((x) => x.when === "运行中"));
+    assert.ok(!live?.sections.some((x) => x.group === "运行中"));
   });
 
   it("没有 TUI 面板时退回纯文本记录", async () => {
@@ -97,7 +100,7 @@ describe("OverviewComponent", () => {
 
   it("底部只显示选中项能做的操作；没有操作的按键无效", () => {
     const { c, result } = component();
-    assert.match(c.render(80).join("\n"), /Enter 处理 · Esc 关闭/);
+    assert.match(c.render(80).join("\n"), /Enter 处理  │  ↑↓ 选择  PgUp\/PgDn 滚动  │  Esc 关闭/);
     c.handleInput("\u001b[B");
     assert.doesNotMatch(c.render(80).join("\n"), /Enter 处理/);
     c.handleInput("\r");

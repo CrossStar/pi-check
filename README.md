@@ -104,7 +104,8 @@ state 未连接时可以带 `selected: <主机>`：工具仍指向这台主机�
 | 路径 | 内容 |
 |---|---|
 | `extensions/index.ts` | 把 pi 的事件、工具和命令接到 `Engine` 上 |
-| `extensions/confirm-view.ts` | TUI 中确认规则集的界面：规则列表加可滚动的说明 |
+| `extensions/confirm-view.ts` | TUI 中的三个界面（/check 面板、确认规则集、请求列表）：列表加可滚动的说明 |
+| `extensions/panel-view.ts` | 面板的绘制工具：标题栏、分隔线、按键提示、列宽、高度 |
 | `src/confirm.ts` | 确认界面的内容：每条规则的概括与全文；没有 TUI 时的纯文本 |
 | `src/engine.ts` | 核心：按事件匹配规则、运行、记录结果、决定后果；通过 `Host` 接口与 pi 交互 |
 | `src/config.ts` | 读取并校验 `check.toml` |

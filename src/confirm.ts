@@ -18,6 +18,19 @@ export interface ConfirmSection {
   attention?: boolean;
   /** /check 面板：这一项可用的操作（按键与底部提示） */
   actions?: { key: string; label: string }[];
+  /** 列表第一列：状态图标与文字 */
+  status?: Status;
+  /** 所属分组；与上一项不同时，列表中先画一行组名 */
+  group?: string;
+}
+
+/** 颜色用主题的名字：success 正常、warning 要你处理、error 出错、accent 进行中、muted 次要 */
+export type Tone = "success" | "warning" | "error" | "accent" | "muted";
+
+export interface Status {
+  icon: string;
+  text: string;
+  tone: Tone;
 }
 
 export interface ConfirmView {
@@ -26,6 +39,12 @@ export interface ConfirmView {
   /** 标题下方的一行概况 */
   overview: string;
   sections: ConfirmSection[];
+  /** 标题栏左侧「check · 标题」中的标题 */
+  title?: string;
+  /** 标题栏右侧的摘要；没有时显示 overview */
+  badges?: { text: string; tone: Tone }[];
+  /** 列表的表头（状态、名称、时机或范围、说明）；没有时不画表头 */
+  columns?: string[];
 }
 
 export const WHEN_TEXT: Record<EventName, string> = {
@@ -72,7 +91,7 @@ export function buildConfirmView(
   const counts = rs.rules.length || !(rs.protect.deny.length + rs.protect.ask.length) ? [`${rs.rules.length} 条规则`] : [];
   if (rs.protect.deny.length + rs.protect.ask.length) counts.push(`${rs.protect.deny.length + rs.protect.ask.length} 处保护`);
   if (rs.copyToProject) counts.push(`复制到 checks/${rs.name}/`);
-  return { name: rs.name, source, overview: counts.join(" · "), sections };
+  return { name: rs.name, source, overview: counts.join(" · "), sections, title: `确认规则集 ${rs.name}`, columns: ["项", "时机", "说明"] };
 }
 
 /** 没有 TUI 时的纯文本 */
@@ -224,6 +243,9 @@ export function buildRequestsView(items: readonly RequestItem[]): ConfirmView {
     source: "agent 请求你运行只由用户执行的规则",
     overview: `${items.length} 个待你决定`,
     sections,
+    title: "待你决定的请求",
+    badges: [{ text: `⚠ ${items.length} 个待你决定`, tone: "warning" }],
+    columns: ["规则", "提交", "理由"],
   };
 }
 

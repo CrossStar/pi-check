@@ -12,7 +12,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, posix } from "node:path";
 import { randomBytes } from "node:crypto";
-import { buildConfirmView, buildRequestsView, type ConfirmView, quoteArg, type RequestItem, requestCommand, requestsText, ruleSummary, describeWhen, WHEN_TEXT } from "./confirm.ts";
+import { buildConfirmView, buildRequestsView, type ConfirmView, type Status, quoteArg, type RequestItem, requestCommand, requestsText, ruleSummary, describeWhen, WHEN_TEXT } from "./confirm.ts";
 import { matchesAny } from "./glob.ts";
 import {
   confirm as confirmRecord,
@@ -1222,7 +1222,9 @@ export class Engine {
       const first = requests[0] as (typeof requests)[number];
       add(
         {
-          label: `待你决定 ${requests.length}`,
+          group: "待你决定",
+          status: { icon: "⚠", text: "待决定", tone: "warning" },
+          label: `${requests.length} 个请求`,
           when: "请求",
           summary: `${first.req.name} ${first.req.ruleId}：${first.req.reason.split("\n")[0]}${requests.length > 1 ? ` 等 ${requests.length} 个` : ""}`,
           body: requests.map((p, i) => `${i + 1}. ${requestCommand(p.req.name, p.req.ruleId, p.req.args)}\n   理由：${p.req.reason}`).join("\n\n"),
@@ -1231,13 +1233,13 @@ export class Engine {
         [[{ key: "enter", label: "Enter 处理" }, async () => (await this.requestsCommand(), true)]],
       );
     }
-    if (conn && error) add({ label: "远端", when: conn.host, summary: "求不出远端项目", body: error, attention: true });
+    if (conn && error) add({ group: "待你决定", status: { icon: "✗", text: "出错", tone: "error" }, label: "远端", when: conn.host, summary: "求不出远端项目", body: error, attention: true });
 
     for (const scope of scopes) {
       const records = Object.values(this.records(scope));
       const place = scope.project.host ? `远端 ${scope.project.host}` : "本机";
       if (records.length === 0) {
-        add({ label: "（没有规则）", when: place, summary: "本项目没有注册规则，pi-check 不起作用", body: `项目：${where(scope)}\n\n注册：让 agent 按 skill 调用 check_register。` });
+        add({ group: "规则集", status: { icon: "○", text: "没有", tone: "muted" }, label: "（没有规则）", when: place, summary: "本项目没有注册规则，pi-check 不起作用", body: `项目：${where(scope)}\n\n注册：让 agent 按 skill 调用 check_register。` });
         continue;
       }
       for (const record of records) {
@@ -1246,6 +1248,7 @@ export class Engine {
         const pending = !record.confirmed;
         const changed = !pending && src.kind === "changed";
         const status = pending ? "等待确认" : src.kind === "same" ? "已生效" : src.kind === "missing" ? "已生效，来源不见了" : `skill 有改动（${src.files.length} 个文件）`;
+        let copyBad = false;
         const lines = [`状态：${status}`, record.user ? "用户级：对所有项目生效，本机与远端都一样" : `项目：${where(scope)}`, `来源：${record.source}`];
         if (a) {
           lines.push("", "规则：");
@@ -1256,20 +1259,36 @@ export class Engine {
         }
         try {
           const copy = await scope.site.copyState(scope.project, record, this.store);
-          if (copy.kind === "differs" || copy.kind === "missing") lines.push("", `项目副本 checks/${record.name}/ 与已确认的规则不同`);
+          if (copy.kind === "differs" || copy.kind === "missing") {
+            copyBad = true;
+            lines.push("", `项目副本 checks/${record.name}/ ${copy.kind === "missing" ? "不见了" : "与已确认的规则不同"}；按 c 重新生成。`);
+          }
         } catch (e) {
           lines.push("", `项目副本无法检查：${(e as Error).message}`);
         }
         if (changed) lines.push("", "改动的文件：", ...(src.kind === "changed" ? src.files.map((f) => `  • ${f}`) : []));
         const acts: [OverviewAction, () => Promise<boolean>][] = [];
         if (pending || changed) acts.push([{ key: "c", label: "c 确认改动" }, async () => (await this.confirmCommand(record.name), true)]);
+        else if (copyBad) acts.push([{ key: "c", label: "c 重新生成副本" }, async () => (await this.confirmCommand(record.name), true)]);
+        const protects = a ? a.ruleSet.protect.deny.length + a.ruleSet.protect.ask.length : 0;
+        const st = pending
+          ? { icon: "◌", text: "待确认", tone: "warning" as const }
+          : changed
+            ? { icon: "↻", text: "有改动", tone: "warning" as const }
+            : src.kind === "missing" || copyBad
+              ? { icon: "!", text: "已生效", tone: "warning" as const }
+              : { icon: "✓", text: "已生效", tone: "success" as const };
+        const facts = a ? [`${a.ruleSet.rules.length} 条规则`, ...(protects ? [`${protects} 处保护`] : [])] : [];
+        const issue = pending ? "运行 c 确认后生效" : changed ? `skill 改了 ${src.kind === "changed" ? src.files.length : 0} 个文件，按 c 确认` : src.kind === "missing" ? "来源不见了，按快照执行" : copyBad ? "项目副本与规则不同，按 c 重新生成" : "";
         add(
           {
+            group: "规则集",
+            status: st,
             label: record.name,
             when: record.user ? "用户级" : place,
-            summary: a ? `${status} · ${a.ruleSet.rules.length} 条规则${a.ruleSet.protect.deny.length + a.ruleSet.protect.ask.length ? ` · ${a.ruleSet.protect.deny.length + a.ruleSet.protect.ask.length} 处保护` : ""}` : status,
+            summary: [issue, ...facts].filter(Boolean).join(" · "),
             body: lines.join("\n"),
-            ...(pending || changed ? { attention: true } : {}),
+            ...(pending || changed || copyBad ? { attention: true } : {}),
           },
           acts,
         );
@@ -1279,31 +1298,52 @@ export class Engine {
     for (const t of this.tasks.list()) {
       const [name, id] = t.key.replace(/@.*$/, "").split("/") as [string, string];
       add(
-        { label: t.key, when: "运行中", summary: `${t.kind === "review" ? "审查" : "规则程序"}，已 ${elapsed(t.startedAt)}`, body: `开始于 ${t.startedAt.toLocaleTimeString()}\n发起：${t.initiator}` },
+        {
+          group: "运行中",
+          status: { icon: "●", text: "运行中", tone: "accent" },
+          label: t.key,
+          when: elapsedShort(t.startedAt),
+          summary: t.kind === "review" ? "独立审查" : "规则程序",
+          body: `开始于 ${t.startedAt.toLocaleTimeString()}，已运行 ${elapsed(t.startedAt)}\n发起：${t.initiator}`,
+        },
         [[{ key: "s", label: "s 停止" }, async () => (this.stopCommand(name, id), true)]],
       );
     }
 
-    const recent = this.recent.slice(-10).reverse();
-    if (recent.length) {
-      const icon: Record<string, string> = { pass: "✓", valid: "✓", written: "✓", fail: "✗", error: "!", "bad-format": "!", stale: "↻", skipped: "↻", aborted: "·" };
+    // 最近结果：每条规则只留最近一次，最新的在前
+    const latest = new Map<string, Report>();
+    for (const r of this.recent) latest.set(r.key, r);
+    const recent = [...latest.values()].reverse().slice(0, 8);
+    for (const r of recent) {
+      const st = verdictStatus(r.verdict);
+      const out = r.output.trim();
       add({
-        label: "最近结果",
-        when: recent[0]?.at.toLocaleTimeString() ?? "",
-        summary: recent.slice(0, 4).map((r) => `${icon[r.verdict] ?? "·"} ${r.key}`).join("  "),
-        body: recent
-          .map((r) => `${icon[r.verdict] ?? "·"} ${r.at.toLocaleTimeString()}  ${r.key}  ${verdictText(r.verdict)}${r.durationMs ? ` ${(r.durationMs / 1000).toFixed(1)}s` : ""}${r.verdict === "fail" || r.verdict === "error" ? `\n    ${r.output.split("\n").slice(0, 3).join("\n    ")}` : ""}`)
-          .join("\n"),
+        group: "最近结果",
+        status: st,
+        label: r.key,
+        when: `${elapsedShort(r.at)} 前`,
+        summary: `${verdictText(r.verdict)}${r.durationMs ? ` · ${(r.durationMs / 1000).toFixed(1)}s` : ""}${st.tone === "error" || st.tone === "warning" ? ` · ${out.split("\n")[0] ?? ""}` : ""}`,
+        body: [`${r.at.toLocaleTimeString()}  ${verdictText(r.verdict)}${r.durationMs ? `，用时 ${(r.durationMs / 1000).toFixed(1)} 秒` : ""}`, `时机：${WHEN_TEXT[r.event]} · 发起：${r.initiator}`, ...(out ? ["", out] : [])].join("\n"),
       });
     }
 
     const stats = [...this.sites.values()].filter((s) => s.stats.calls > 0);
     const uses = [...this.active.values(), ...[...this.remoteScopes.values()].flatMap((s) => [...s.active.values()])].some((a) => a.ruleSet.rules.some((r) => r.do.type === "agent"));
     const foot = [uses ? `审查者：${this.reviewer.describe()}` : "", stats.length ? `远端往返：${stats.map((s) => `${s.host} ${s.stats.calls} 次`).join("，")}` : ""].filter(Boolean).join(" · ");
+    const running = this.tasks.list().length;
+    const failing = recent.filter((r) => r.verdict === "fail" || r.verdict === "error").length;
+    const badges: NonNullable<ConfirmView["badges"]> = [];
+    if (requests.length) badges.push({ text: `⚠ ${requests.length} 待你决定`, tone: "warning" });
+    if (running) badges.push({ text: `● ${running} 运行中`, tone: "accent" });
+    if (failing) badges.push({ text: `✗ ${failing} 未通过`, tone: "error" });
+    if (!badges.length) badges.push({ text: "✓ 没有待处理的事", tone: "success" });
     const view: ConfirmView = {
       name: "check",
-      source: foot || where(scopes[0] as Scope),
-      overview: [requests.length ? `待你决定 ${requests.length}` : "", this.tasks.list().length ? `运行中 ${this.tasks.list().length}` : ""].filter(Boolean).join(" · "),
+      title: "规则与检查",
+      source: [where(scopes[0] as Scope), foot].filter(Boolean).join(" · "),
+      overview: [requests.length ? `待你决定 ${requests.length}` : "", running ? `运行中 ${running}` : ""].filter(Boolean).join(" · "),
+      badges,
+      columns: ["状态", "名称", "范围 / 时间", "说明"],
       sections,
     };
     return { view, run };
@@ -2034,6 +2074,34 @@ export class Engine {
 
 function sameArgs(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+function elapsedShort(since: Date): string {
+  const s = Math.max(0, Math.round((Date.now() - since.getTime()) / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  return h < 48 ? `${h}h${String(m % 60).padStart(2, "0")}m` : `${Math.floor(h / 24)}d${String(h % 24).padStart(2, "0")}h`;
+}
+
+function verdictStatus(v: Report["verdict"]): Status {
+  switch (v) {
+    case "pass":
+    case "valid":
+    case "written":
+      return { icon: "✓", text: "通过", tone: "success" };
+    case "fail":
+      return { icon: "✗", text: "不合格", tone: "error" };
+    case "error":
+    case "bad-format":
+      return { icon: "!", text: "出错", tone: "error" };
+    case "stale":
+    case "skipped":
+      return { icon: "↻", text: "作废", tone: "warning" };
+    default:
+      return { icon: "■", text: "已停止", tone: "muted" };
+  }
 }
 
 function elapsed(since: Date): string {
