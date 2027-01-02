@@ -1659,7 +1659,11 @@ export class Engine {
     if ("problems" in inspected) return `字段有误：\n${inspected.problems.map((p) => `- ${p}`).join("\n")}`;
     const rs = inspected.ruleSet;
     const src = record.confirmed && record.source === dir ? sourceState(record) : undefined;
-    if (src?.kind === "same") return `已生效${at}：${this.summary(rs)}`;
+    if (src?.kind === "same") {
+      // 规则没变，但项目副本可能缺了或是旧的（删掉、切到旧分支）：用户运行 /check confirm 就是要重新生成它
+      const note = record.copyToProject ? await this.restoreCopy(scope, record, rs.name) : "";
+      return `已生效${at}：${this.summary(rs)}${note}`;
+    }
     const changedFiles = src?.kind === "changed" ? src.files : undefined;
     const replacing = record.confirmed && record.source !== dir ? record.source : undefined;
     const place = record.user ? `${dir}\n用户级：对所有项目生效，本机与远端都一样` : project.host ? `${dir}\n生效于 ${where(scope)}` : dir;
@@ -1669,18 +1673,7 @@ export class Engine {
     }
     if (record.user && rs.copyToProject) return "已拒绝：用户级规则集不能写进项目（copy_to_project = true），请把它注册到项目上。";
     const confirmed = confirmRecord(this.store, record.user ? USER_KEY : project.repoKey, dir, rs);
-    let copyNote = "";
-    if (confirmed.copyToProject) {
-      try {
-        const changed = await scope.site.writeCopy(project, confirmed, this.store);
-        if (changed.length) {
-          copyNote = `\n项目副本已更新（${changed.length} 个文件），请提交 checks/${rs.name}/。`;
-          this.host.sendToAgent(`${tag} 用户确认了规则集 ${rs.name}，项目里的 checks/${rs.name}/ 已更新${at}，请提交这些改动。`, { wake: false });
-        }
-      } catch (error) {
-        copyNote = `\n注意：项目副本 checks/${rs.name}/ 没能写入（${(error as Error).message}）。需要时请用户重新运行 /check confirm ${rs.name}。`;
-      }
-    }
+    let copyNote = confirmed.copyToProject ? await this.restoreCopy(scope, confirmed, rs.name) : "";
     if (record.user) {
       const dropped = dropProjectCopies(this.store, rs.name, dir);
       if (dropped) copyNote += `\n已从 ${dropped} 个项目的注册中去掉同一来源的 ${rs.name}，改由用户级生效。`;
@@ -1711,6 +1704,19 @@ export class Engine {
     const record: RuleSetRecord = existing ? { ...existing, user: true } : { name: rs.name, source: dir, copyToProject: false, user: true };
     const result = await this.reviewAndConfirm(this.local, dir, existing?.source === dir ? record : { ...record, source: dir });
     this.host.notify(result, result.startsWith("已生效") ? "info" : "warning");
+  }
+
+  /** 让项目副本与已确认的快照一致：缺的补上、不同的覆盖。返回给用户看的说明（没有改动时为空）。 */
+  private async restoreCopy(scope: Scope, record: RuleSetRecord, name: string): Promise<string> {
+    const at = scope.project.host ? `（${where(scope)}）` : "";
+    try {
+      const changed = await scope.site.writeCopy(scope.project, record, this.store);
+      if (changed.length === 0) return "";
+      this.host.sendToAgent(`${tag} 用户确认了规则集 ${name}，项目里的 checks/${name}/ 已更新${at}，请提交这些改动。`, { wake: false });
+      return `\n项目副本已更新（${changed.length} 个文件），请提交 checks/${name}/。`;
+    } catch (error) {
+      return `\n注意：项目副本 checks/${name}/ 没能写入（${(error as Error).message}）。需要时请用户重新运行 /check confirm ${name}。`;
+    }
   }
 
   private async copyNote(scope: Scope, record: RuleSetRecord): Promise<string> {

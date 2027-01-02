@@ -270,6 +270,22 @@ describe("项目副本", () => {
     assert.equal(await e2.toolCall("write", { path: "src/ok.py" }, s.root), undefined);
   });
 
+  it("规则没变时 /check confirm 也重新生成缺失或过期的副本，不再弹确认框", async () => {
+    const s = setup(body(), { "rules/lint.mjs": LINT_JS });
+    await registered(s);
+    const { rmSync } = await import("node:fs");
+    rmSync(join(s.root, "checks"), { recursive: true });
+    const asked = s.host.selects.length;
+    assert.match(await s.engine.confirmCommand("research"), /^已生效[\s\S]*项目副本已更新/);
+    assert.equal(s.host.selects.length, asked, "内容已确认过，不再询问");
+    assert.ok(existsSync(join(s.root, "checks/research/rules/lint.mjs")));
+    writeFileSync(join(s.root, "checks/research/rules/lint.mjs"), "// 旧分支的版本");
+    assert.match(await s.engine.confirmCommand("research"), /项目副本已更新（1 个文件）/);
+    assert.equal(readFileSync(join(s.root, "checks/research/rules/lint.mjs"), "utf8"), LINT_JS);
+    // 副本一致时什么都不写
+    assert.doesNotMatch(await s.engine.confirmCommand("research"), /项目副本/);
+  });
+
   it("编辑项目副本先问用户", async () => {
     const s = setup(body(), { "rules/lint.mjs": LINT_JS });
     await registered(s);
