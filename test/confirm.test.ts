@@ -14,6 +14,7 @@ const longNote = (id: string) => `── 1 ${id}：一句话概括 ────�
 const rs: RuleSet = {
   name: "demo",
   copyToProject: true,
+  requiresGit: false,
   protect: { deny: ["experiments/**"], ask: ["question.md"] },
   rules: Array.from({ length: 12 }, (_, i) => rule(`rule-${i}`, longNote(`rule-${i}`), i % 2 ? "agent_settled" : "manual")),
   here: "/x",

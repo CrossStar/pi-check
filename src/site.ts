@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { matchesAny } from "./glob.ts";
-import { FileHasher, listProjectFiles, type Project, realPath } from "./project.ts";
+import { FileHasher, LARGE_PROJECT_FILES, listProjectFiles, type Project, realPath } from "./project.ts";
 import { copyState, type Active, type CopyState, projectCopyDir, writeProjectCopy } from "./registry.ts";
 import { runScript, type RunResult } from "./runner.ts";
 import type { RuleSetRecord, Store } from "./store.ts";
@@ -42,6 +42,17 @@ export interface Site {
   ruleDirs(active: Active, project: Project): string[];
   copyState(project: Project, record: RuleSetRecord, store: Store): Promise<CopyState>;
   writeCopy(project: Project, record: RuleSetRecord, store: Store): Promise<string[]>;
+  /** 注册前看一眼项目：文件多不多（数到 LARGE_PROJECT_FILES 为止）。 */
+  probeProject(project: Project): Promise<ProjectProbe>;
+}
+
+export interface ProjectProbe {
+  /** 数到的文件数；large 时是下限 */
+  files: number;
+  /** 文件数达到 LARGE_PROJECT_FILES，或列文件超时 */
+  large: boolean;
+  /** 列文件超时 */
+  timedOut?: boolean;
 }
 
 /** 一组文件的合并指纹（与顺序无关）。 */
@@ -112,5 +123,10 @@ export class LocalSite implements Site {
 
   async writeCopy(project: Project, record: RuleSetRecord, store: Store): Promise<string[]> {
     return writeProjectCopy(project, record, store);
+  }
+
+  async probeProject(project: Project): Promise<ProjectProbe> {
+    const files = listProjectFiles(project, LARGE_PROJECT_FILES).length;
+    return { files, large: files >= LARGE_PROJECT_FILES };
   }
 }

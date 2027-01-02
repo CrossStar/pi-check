@@ -41,9 +41,12 @@ export const WHEN_TEXT: Record<EventName, string> = {
 export function buildConfirmView(
   rs: RuleSet,
   source: string,
-  extra: { changedFiles?: string[]; replacing?: string },
+  extra: { changedFiles?: string[]; replacing?: string; warning?: string },
 ): ConfirmView {
   const sections: ConfirmSection[] = [];
+  if (extra.warning) {
+    sections.push({ label: "注意", summary: extra.warning.split("\n")[0] as string, body: extra.warning, attention: true });
+  }
   if (extra.replacing) {
     sections.push({
       label: "替换",

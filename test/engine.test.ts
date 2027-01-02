@@ -185,6 +185,45 @@ describe("用户级规则集", () => {
   });
 });
 
+describe("注册前检查目录", () => {
+  it("requires_git 的规则集不能注册到不是 git 的目录", async () => {
+    const s = setup(`version = 1\nname = "demo"\nrequires_git = true\n` + lint(`event = "tool_result"\nedit = ["src/**"]`), { "rules/lint.mjs": LINT_JS });
+    const { rmSync } = await import("node:fs");
+    rmSync(join(s.root, ".git"), { recursive: true });
+    await s.engine.start(s.root, "startup");
+    assert.match(await s.engine.register(s.check, s.root), /^已拒绝：规则集 demo 要求项目是 git 仓库/);
+    assert.equal(s.host.selects.length, 0);
+  });
+
+  it("home 不能注册项目规则", async () => {
+    const s = setup(toml("demo", lint(`event = "tool_result"\nedit = ["src/**"]`)), { "rules/lint.mjs": LINT_JS });
+    const { rmSync } = await import("node:fs");
+    rmSync(join(s.root, ".git"), { recursive: true });
+    const home = process.env.HOME;
+    process.env.HOME = s.root;
+    try {
+      const e = new Engine(s.host, s.store);
+      await e.start(s.root, "startup");
+      assert.match(await e.register(s.check, s.root), /^已拒绝：.*home 或根目录/);
+    } finally {
+      process.env.HOME = home;
+    }
+  });
+
+  it("文件很多时确认框里提醒，结果也带上提醒", async () => {
+    const s = setup(toml("demo", lint(`event = "tool_result"\nedit = ["src/**"]`)), { "rules/lint.mjs": LINT_JS });
+    const { LARGE_PROJECT_FILES } = await import("../src/project.ts");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(join(s.root, "many"));
+    for (let i = 0; i < LARGE_PROJECT_FILES; i++) writeFileSync(join(s.root, "many", `f${i}`), "");
+    await s.engine.start(s.root, "startup");
+    s.host.answers.push("确认生效");
+    const res = await s.engine.register(s.check, s.root);
+    assert.match(s.host.selects[0] ?? "", /【注意】.*文件至少 20000 个/);
+    assert.match(res, /注意：文件至少 20000 个/);
+  });
+});
+
 describe("项目副本", () => {
   const body = (extra = "") =>
     toml("research", lint(`event = "tool_result"\nedit = ["src/**"]`), `copy_to_project = true\n${extra}`);

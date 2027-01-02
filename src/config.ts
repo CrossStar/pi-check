@@ -242,13 +242,14 @@ export function parseRuleSet(text: string, here: string): RuleSet {
     throw new ConfigError([`check.toml 不是合法的 TOML：${(error as Error).message}`]);
   }
   const out: string[] = [];
-  for (const k of unknownKeys(data, ["version", "name", "copy_to_project", "protect", "rule"])) out.push(`不认识的字段 ${k}`);
+  for (const k of unknownKeys(data, ["version", "name", "copy_to_project", "requires_git", "protect", "rule"])) out.push(`不认识的字段 ${k}`);
   if (data.version !== 1) out.push("version 要写 1");
   const name = data.name;
   if (typeof name !== "string" || !NAME.test(name) || RESERVED_NAMES.has(name)) {
-    out.push("name 只用小写字母、数字、连字符，且不能是 confirm、remove、stop");
+    out.push(`name 只用小写字母、数字、连字符，且不能是 ${[...RESERVED_NAMES].join("、")}`);
   }
   if ("copy_to_project" in data && typeof data.copy_to_project !== "boolean") out.push("copy_to_project 是 true 或 false");
+  if ("requires_git" in data && typeof data.requires_git !== "boolean") out.push("requires_git 是 true 或 false");
 
   const protectRaw = data.protect ?? {};
   const protect = { deny: [] as string[], ask: [] as string[] };
@@ -295,6 +296,7 @@ export function parseRuleSet(text: string, here: string): RuleSet {
   return {
     name: name as string,
     copyToProject: data.copy_to_project === true,
+    requiresGit: data.requires_git === true,
     protect,
     rules,
     here,

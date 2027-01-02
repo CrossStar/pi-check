@@ -86,11 +86,14 @@ export function isInside(absReal: string, dir: string): boolean {
 const SKIP_DIRS = new Set([".git", "node_modules", "__pycache__", ".venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"]);
 const MAX_FILES = 50_000;
 
+/** 注册时文件数达到这个数就提醒：多半不是一个项目（如 home），每次检查都要列出全部文件 */
+export const LARGE_PROJECT_FILES = 20_000;
+
 /** 项目中的文件（相对路径）。git 项目用 `git ls-files`，包含未跟踪但未忽略的文件。 */
-export function listProjectFiles(project: Project): string[] {
+export function listProjectFiles(project: Project, limit = MAX_FILES): string[] {
   if (project.isGit) {
     const out = gitRaw(project.root, ["ls-files", "-z", "-co", "--exclude-standard"]);
-    if (out !== undefined) return out.split("\0").filter(Boolean).slice(0, MAX_FILES);
+    if (out !== undefined) return out.split("\0").filter(Boolean).slice(0, limit);
   }
   const files: string[] = [];
   const walk = (dir: string, prefix: string) => {
@@ -101,7 +104,7 @@ export function listProjectFiles(project: Project): string[] {
       return;
     }
     for (const e of entries) {
-      if (files.length >= MAX_FILES) return;
+      if (files.length >= limit) return;
       if (e.isDirectory()) {
         if (!SKIP_DIRS.has(e.name)) walk(join(dir, e.name), `${prefix}${e.name}/`);
       } else if (e.isFile()) files.push(`${prefix}${e.name}`);

@@ -9,6 +9,7 @@
  */
 
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, posix } from "node:path";
 import { randomBytes } from "node:crypto";
 import { buildConfirmView, buildRequestsView, type ConfirmView, quoteArg, type RequestItem, requestCommand, requestsText, ruleSummary, describeWhen, WHEN_TEXT } from "./confirm.ts";
@@ -125,6 +126,16 @@ export interface Scope {
   started: boolean;
   /** 远端：上次停下以来有过远端操作 */
   dirty: boolean;
+  /**
+   * 不是 git 仓库、根目录就是 home 或 /：不是一个项目，只是工作时所在的目录。
+   * 编辑过的文件照常检查（用户级规则），但从不列出全部文件：不记基线、停下时不补查、不跑定时规则，也不能在这里注册项目规则。
+   */
+  loose: boolean;
+}
+
+/** 不是 git 仓库、根目录是 home 或 / 的目录不是项目 */
+function isLoose(project: Project, home: string | undefined): boolean {
+  return !project.isGit && (project.root === "/" || (!!home && project.root === home));
 }
 
 interface Found {
@@ -318,7 +329,7 @@ export class Engine {
   }
 
   private setLocal(project: Project): void {
-    this.local = { project, site: this.localSite, active: this.active, seen: new Map(), started: true, dirty: false };
+    this.local = { project, site: this.localSite, active: this.active, seen: new Map(), started: true, dirty: false, loose: isLoose(project, realPath(homedir(), "/")) };
   }
 
   /** 重新读取注册记录与快照。 */
@@ -429,7 +440,7 @@ export class Engine {
   private remoteScope(project: Project, site: RemoteSite): Scope {
     const hit = this.remoteScopes.get(project.worktreeKey);
     if (hit) return hit;
-    const scope: Scope = { project, site, active: new Map(), seen: new Map(), started: false, dirty: false };
+    const scope: Scope = { project, site, active: new Map(), seen: new Map(), started: false, dirty: false, loose: isLoose(project, site.home) };
     this.remoteScopes.set(project.worktreeKey, scope);
     this.loadScope(scope);
     this.prepareRemote(scope);
@@ -439,6 +450,7 @@ export class Engine {
 
   /** 新的远端作用域：后台记下现有文件的指纹。 */
   private prepareRemote(scope: Scope): void {
+    if (scope.loose) return;
     const globs = this.editGlobs(scope);
     if (globs.length > 0) {
       scope.baseline = (async () => {
@@ -721,7 +733,11 @@ export class Engine {
 
   /** 远端执行的工具结果（带 details.sshHost）。远端编辑到 turn_end 再批量求项目并运行规则。 */
   private remoteToolResult(sshHost: string, toolName: string, input: Record<string, unknown>, isError: boolean, callId?: string): void {
-    for (const scope of this.remoteScopes.values()) if (scope.project.host === sshHost) scope.dirty = true;
+    // 只标记命令所在目录的项目：命令在别的目录执行时，与其他项目无关
+    const at = this.connected();
+    if (at?.host === sshHost) {
+      for (const scope of this.remoteScopes.values()) if (scope.project.host === sshHost && insidePosix(at.cwd, scope.project.root)) scope.dirty = true;
+    }
     const precheck = !!callId && this.remoteCalls.delete(callId);
     if (isError || !EDIT_TOOLS.has(toolName) || typeof input.path !== "string") return;
     // 这台主机上没有注册任何规则集：与本机未注册时相同，什么都不做
@@ -779,6 +795,7 @@ export class Engine {
         if (!item.scope || item.rel === undefined) continue;
         const set = edits.get(item.scope) ?? new Set<string>();
         edits.set(item.scope, set);
+        item.scope.dirty = true;
         set.add(item.rel);
         if (!(list[i] as (typeof list)[number]).precheck && this.hasGuards(item.scope, item.rel)) {
           notices.push(`远端 ${host} 上的 ${item.rel} 在编辑之前没有按远端检查（当时 pi-check 不知道已连上远端），保护与操作前规则没有执行。请告诉用户核对这次编辑。`);
@@ -882,6 +899,7 @@ export class Engine {
   }
 
   private async settleScope(scope: Scope, problems: string[]): Promise<void> {
+    if (scope.loose) return;
     if (scope.project.host) {
       if (!scope.dirty) return;
       const conn = this.connected();
@@ -1587,6 +1605,12 @@ export class Engine {
     const name = inspected.ruleSet.name;
     if (RESERVED_NAMES.has(name)) return `字段有误：${name} 是保留字。`;
     const at = scope.project.host ? `（${where(scope)}）` : "";
+    if (scope.loose) {
+      return `已拒绝：${where(scope)} 是 home 或根目录，不是一个项目。到项目目录（git 仓库的根目录）中再注册；对所有项目生效的规则由用户用 /check global add 登记。`;
+    }
+    if (inspected.ruleSet.requiresGit && !scope.project.isGit) {
+      return `已拒绝：规则集 ${name} 要求项目是 git 仓库，${where(scope)} 不是。先在项目根目录运行 git init，或到项目目录中再注册。`;
+    }
     const existing = this.records(scope)[name];
     if (existing?.confirmed && existing.source === dir) {
       const src = sourceState(existing);
@@ -1596,14 +1620,33 @@ export class Engine {
         return `等待确认${at}：规则有改动，旧规则继续生效。请用户运行 /check confirm ${name}。${copy}`;
       }
     }
+    const warning = existing?.confirmed ? undefined : await this.projectWarning(scope);
     if (!existing?.confirmed || existing.source !== dir) recordPending(this.store, scope.project.repoKey, dir, inspected.ruleSet);
-    if (!this.host.hasUI()) return `等待确认${at}：请用户运行 /check confirm ${name} 后规则才生效。`;
+    if (!this.host.hasUI()) return `等待确认${at}：请用户运行 /check confirm ${name} 后规则才生效。${warning ? `\n注意：${warning}` : ""}`;
     const record = this.records(scope)[name] as RuleSetRecord;
-    return this.reviewAndConfirm(scope, dir, existing?.source === dir ? record : { ...record, source: dir });
+    const result = await this.reviewAndConfirm(scope, dir, existing?.source === dir ? record : { ...record, source: dir }, warning);
+    return warning ? `${result}\n注意：${warning}` : result;
+  }
+
+  /** 注册到一个项目前看一眼：是 home 或根目录、文件太多时提醒（不拦）。看不了时也说明。 */
+  private async projectWarning(scope: Scope): Promise<string | undefined> {
+    let p;
+    try {
+      p = await scope.site.probeProject(scope.project);
+    } catch (error) {
+      return `没能检查 ${where(scope)} 是否像一个项目：${(error as Error).message}`;
+    }
+    const out: string[] = [];
+    if (!scope.project.isGit) out.push(`${where(scope)} 不是 git 仓库，项目就是这个目录本身。`);
+    if (p.timedOut) out.push("数文件超时，文件非常多；每次检查都要列出全部文件，会很慢甚至超时。");
+    else if (p.large) out.push(`文件至少 ${p.files} 个；每次检查都要列出全部文件，会很慢甚至超时。`);
+    if (!p.large && !p.timedOut) return undefined;
+    out.push("通常应在项目目录（git 仓库的根目录）中注册。确认后要撤销，用 /check remove <name>。");
+    return out.join("\n");
   }
 
   /** 向用户展示全部规则（及改动的文件），确认后保存快照。 */
-  private async reviewAndConfirm(scope: Scope, dir: string, record: RuleSetRecord): Promise<string> {
+  private async reviewAndConfirm(scope: Scope, dir: string, record: RuleSetRecord, warning?: string): Promise<string> {
     const project = scope.project;
     const at = project.host ? `（${where(scope)}）` : "";
     const inspected = inspectSource(dir);
@@ -1614,7 +1657,7 @@ export class Engine {
     const changedFiles = src?.kind === "changed" ? src.files : undefined;
     const replacing = record.confirmed && record.source !== dir ? record.source : undefined;
     const place = record.user ? `${dir}\n用户级：对所有项目生效，本机与远端都一样` : project.host ? `${dir}\n生效于 ${where(scope)}` : dir;
-    const ok = await this.host.confirmRuleSet(buildConfirmView(rs, place, { changedFiles, replacing }));
+    const ok = await this.host.confirmRuleSet(buildConfirmView(rs, place, { changedFiles, replacing, ...(warning ? { warning } : {}) }));
     if (!ok) {
       return record.confirmed ? `已拒绝：用户没有确认改动，旧规则继续生效。` : `已拒绝：用户没有确认，规则不生效。`;
     }
@@ -1748,7 +1791,7 @@ export class Engine {
   }
 
   private armTimers(scope: Scope): void {
-    if (this.isChild || this.disposed) return;
+    if (this.isChild || this.disposed || scope.loose) return;
     for (const f of this.rules(scope, "timer")) {
       const when = f.rule.when;
       if (when.event !== "timer") continue;
@@ -1807,6 +1850,7 @@ export class Engine {
 
   private async baselineSeen(scope: Scope): Promise<void> {
     scope.seen.clear();
+    if (scope.loose) return;
     const globs = this.editGlobs(scope);
     if (globs.length === 0) return;
     for (const [rel, h] of Object.entries(await scope.site.hashGlobs(scope.project, globs))) scope.seen.set(rel, h);
@@ -1815,7 +1859,7 @@ export class Engine {
   /** 内容变了、还没被 tool_result 规则检查过的文件（本机项目）。 */
   async unseenFiles(): Promise<string[]> {
     const scope = this.local;
-    if (!scope) return [];
+    if (!scope || scope.loose) return [];
     const globs = this.editGlobs(scope);
     if (globs.length === 0) return [];
     const all = await scope.site.hashGlobs(scope.project, globs);

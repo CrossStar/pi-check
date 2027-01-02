@@ -50,6 +50,8 @@ export interface Rule {
 export interface RuleSet {
   name: string;
   copyToProject: boolean;
+  /** 规则要求项目是 git 仓库（读 git 状态）：不是时拒绝注册 */
+  requiresGit: boolean;
   protect: { deny: string[]; ask: string[] };
   rules: Rule[];
   /** check.toml 所在的文件夹（运行时是快照） */

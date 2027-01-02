@@ -14,8 +14,8 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { posix } from "node:path";
 import { globsToERE } from "./glob.ts";
-import type { Site, SiteRun } from "./site.ts";
-import { digestFolder, excludeTests, listFolder, type Project, diffDigests } from "./project.ts";
+import type { ProjectProbe, Site, SiteRun } from "./site.ts";
+import { digestFolder, excludeTests, LARGE_PROJECT_FILES, listFolder, type Project, diffDigests } from "./project.ts";
 import type { Active, CopyState } from "./registry.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -187,7 +187,8 @@ const SKIP_FIND = `\\( -name .git -o -name node_modules -o -name __pycache__ -o 
  * 再从最深的已存在目录求 git 顶层与公共目录。输出一行，以 Tab 分隔：标记、输入、真实路径、顶层、公共目录。
  */
 const RESOLVE_FN = [
-  `printf '${HOME_MARK}%s\\n' "$HOME"`,
+  // 真实路径：home 是软链接时也能与项目根目录比较
+  `printf '${HOME_MARK}%s\\n' "$(cd -- "$HOME" 2>/dev/null && pwd -P || printf %s "$HOME")"`,
   `pc_resolve() {`,
   `  pc_in=$1; p1=$1`,
   `  case $p1 in "~") p1=$HOME ;; "~/"*) p1="$HOME/\${p1#??}" ;; esac`,
@@ -241,6 +242,28 @@ export function hashGlobsScript(root: string, isGit: boolean, ere: string): stri
     ? `git -C ${q(root)} ls-files -z -co --exclude-standard`
     : `find . ${SKIP_FIND} -type f -print0 | sed -z 's|^\\./||'`;
   return [`cd -- ${q(root)} || exit 1`, `${list} | grep -zE ${q(ere)} | xargs -0 -r sha256sum -- 2>/dev/null`, `exit 0`].join("\n");
+}
+
+/** 数项目中的文件，数到 limit 为止 */
+export function probeScript(root: string, isGit: boolean, limit: number): string {
+  const list = isGit ? `git -C ${q(root)} ls-files -z -co --exclude-standard` : `find . ${SKIP_FIND} -type f -print0`;
+  return [`cd -- ${q(root)} || exit 1`, `${list} 2>/dev/null | head -z -n ${limit} | tr -cd '\\0' | wc -c`, `exit 0`].join("\n");
+}
+
+/**
+ * 远端命令没有正常结束时，说清楚是哪一种：超时、被终止（没有退出码）、还是失败（退出码与 stderr）。
+ * what 是「列出远端文件」这样的动作；hint 是超时后该怎么办。
+ */
+export function execFailure(what: string, data: ExecData, timeoutMs: number, hint = ""): string {
+  if (data.timedOut) return `${what}超时（${Math.round(timeoutMs / 1000)} 秒）${hint ? `：${hint}` : ""}`;
+  const err = data.stderr.trim().slice(0, 1000);
+  if (data.exitCode === null) return `${what}失败：远端进程被终止，没有退出码${err ? `（${err}）` : ""}`;
+  return `${what}失败（退出码 ${data.exitCode}）${err ? `：${err}` : ""}`;
+}
+
+/** 列文件超时或太多时的建议 */
+function tooManyHint(root: string): string {
+  return `${root} 中文件太多，可能不是一个项目（例如 home）。用 /check 查看这里注册的规则集，/check remove <name> 移除，或到项目目录中工作`;
 }
 
 export function hashFilesScript(root: string, rels: readonly string[]): string {
@@ -480,7 +503,7 @@ export class RemoteSite implements Site {
     if (parsed.home) this.home = parsed.home;
     for (const p of todo) {
       const info = parsed.dirs.get(p);
-      if (!info) return { ok: false, error: `求不出 ${p} 所在的项目：${r.data.stderr.trim() || `退出码 ${r.data.exitCode}`}` };
+      if (!info) return { ok: false, error: execFailure(`求 ${p} 所在的项目`, r.data, RESOLVE_MS) };
       const { hash: _h, ...keep } = info;
       this.remember(p, keep);
       infos.set(p, info);
@@ -504,9 +527,18 @@ export class RemoteSite implements Site {
       HASH_MS + REPLY_GRACE_MS,
     );
     if (!r.ok) throw new RemoteError(r.error);
-    if (r.data.exitCode !== 0) throw new RemoteError(`列出远端文件失败：${r.data.stderr.trim() || `退出码 ${r.data.exitCode}`}`);
-    if (r.data.truncated) throw new RemoteError("远端文件太多，列表被截断");
+    if (r.data.timedOut || r.data.exitCode !== 0) throw new RemoteError(execFailure("列出远端文件", r.data, HASH_MS, tooManyHint(project.root)));
+    if (r.data.truncated) throw new RemoteError(`列出远端文件：输出超过上限，被截断。${tooManyHint(project.root)}`);
     return parseSha(r.data.stdout);
+  }
+
+  async probeProject(project: Project): Promise<ProjectProbe> {
+    const r = await this.exec({ command: BASH_STDIN, stdin: probeScript(project.root, project.isGit, LARGE_PROJECT_FILES), cwd: "/", timeoutMs: RESOLVE_MS }, RESOLVE_MS + REPLY_GRACE_MS);
+    if (!r.ok) throw new RemoteError(r.error);
+    if (r.data.timedOut) return { files: 0, large: true, timedOut: true };
+    if (r.data.exitCode !== 0) throw new RemoteError(execFailure("数远端项目的文件", r.data, RESOLVE_MS));
+    const files = Number(r.data.stdout.trim()) || 0;
+    return { files, large: files >= LARGE_PROJECT_FILES };
   }
 
   async hashFiles(project: Project, rels: readonly string[]): Promise<Record<string, string>> {
@@ -581,7 +613,7 @@ export class RemoteSite implements Site {
     const r = await this.exec({ command: snapshotScript(hash, true), stdin: b64, cwd: "/", timeoutMs: UPLOAD_MS }, UPLOAD_MS + REPLY_GRACE_MS);
     if (!r.ok) return r;
     if (!/__PI_CHECK_SNAPSHOT__=(present|uploaded)/.test(r.data.stdout)) {
-      return { ok: false, error: `上传快照失败：${r.data.stderr.trim() || `退出码 ${r.data.exitCode}`}` };
+      return { ok: false, error: execFailure("上传快照", r.data, UPLOAD_MS) };
     }
     this.present.add(hash);
     return { ok: true };
@@ -709,7 +741,7 @@ export class RemoteSite implements Site {
     const b64 = execFileSync("tar", ["-czf", "-", "-C", snap, "--", ...Object.keys(wanted)], { maxBuffer: 256 * 1024 * 1024 }).toString("base64");
     const r = await this.exec({ command: writeCopyScript(dir, remove), stdin: b64, cwd: "/", timeoutMs: UPLOAD_MS }, UPLOAD_MS + REPLY_GRACE_MS);
     if (!r.ok) throw new RemoteError(r.error);
-    if (r.data.exitCode !== 0) throw new RemoteError(`写入远端项目副本失败：${r.data.stderr.trim() || `退出码 ${r.data.exitCode}`}`);
+    if (r.data.exitCode !== 0) throw new RemoteError(execFailure("写入远端项目副本", r.data, UPLOAD_MS));
     return changed.map((f) => `checks/${record.name}/${f}`);
   }
 }
@@ -837,7 +869,7 @@ class RemoteReviewIO implements ReviewIO {
 
   async readTask(rel: string): Promise<string> {
     const d = await this.run(`cat -- ${q(posix.resolve(this.project.root, rel))}`, RESOLVE_MS);
-    if (d.exitCode !== 0) throw new Error(d.stderr.trim() || `退出码 ${d.exitCode}`);
+    if (d.exitCode !== 0) throw new Error(execFailure(`读远端 ${rel}`, d, RESOLVE_MS));
     return d.stdout;
   }
 
@@ -855,7 +887,7 @@ class RemoteReviewIO implements ReviewIO {
     const tmp = q(`${this.output}.pi-check-tmp`);
     const body = [`mkdir -p -- ${q(posix.dirname(this.output))} || exit 1`, `base64 -d >${tmp} || { rm -f ${tmp}; exit 1; }`, `mv -f ${tmp} ${f}`].join("\n");
     const d = await this.run(body, UPLOAD_MS, Buffer.from(data).toString("base64"));
-    if (d.exitCode !== 0) throw new RemoteError(`写入远端 ${this.output} 失败：${d.stderr.trim() || `退出码 ${d.exitCode}`}`);
+    if (d.exitCode !== 0) throw new RemoteError(execFailure(`写入远端 ${this.output}`, d, UPLOAD_MS));
   }
 
   async removeOutput(): Promise<void> {
@@ -866,7 +898,7 @@ class RemoteReviewIO implements ReviewIO {
   async reviewerDir(signal: AbortSignal): Promise<{ cwd: string; cleanup(): Promise<void>; note: string }> {
     const pack = await this.run(mirrorPackScript(this.project.root, this.project.isGit), MIRROR_MS);
     const line = pack.stdout.split("\n").find((l) => l.startsWith(MIRROR_MARK));
-    if (pack.exitCode !== 0 || !line) throw new RemoteError(`打包远端项目失败：${pack.stderr.trim() || `退出码 ${pack.exitCode}`}`);
+    if (pack.exitCode !== 0 || !line) throw new RemoteError(execFailure("打包远端项目", pack, MIRROR_MS, tooManyHint(this.project.root)));
     const [tmp, sizeText, count, skipped] = line.slice(MIRROR_MARK.length).split("\t") as [string, string, string, string];
     const size = Number(sizeText);
     const drop = () => this.run(`rm -f -- ${q(tmp)}`, RESOLVE_MS).catch(() => undefined);
@@ -879,7 +911,8 @@ class RemoteReviewIO implements ReviewIO {
       for (let off = 0; off < size; off += MIRROR_CHUNK) {
         if (signal.aborted) throw new Error("已停止");
         const d = await this.run(`tail -c +${off + 1} -- ${q(tmp)} | head -c ${MIRROR_CHUNK} | base64 -w0`, MIRROR_MS);
-        if (d.exitCode !== 0 || d.truncated) throw new RemoteError(`取回远端项目失败：${d.stderr.trim() || `退出码 ${d.exitCode}`}`);
+        if (d.exitCode !== 0) throw new RemoteError(execFailure("取回远端项目", d, MIRROR_MS));
+        if (d.truncated) throw new RemoteError("取回远端项目失败：一段输出超过上限，被截断");
         parts.push(Buffer.from(d.stdout.trim(), "base64"));
       }
     } finally {

@@ -70,6 +70,8 @@ function fakeProvider(events: EventBus, state: RemoteState): FakeProvider {
       clearTimeout(timer);
       reply(CH.exec, requestId, { success: true, data: { exitCode: code, stdout, stderr, timedOut: code === null } });
     });
+    // cd 失败时子进程可能在写入前就退出：与真实的 ssh 相同，忽略 EPIPE
+    child.stdin.on("error", () => {});
     child.stdin.end(stdin ?? "");
   });
   return p;
@@ -81,13 +83,14 @@ const lintRule = (event: string, globs = `["src/**"]`) =>
   rule("lint", `event = "${event}"\nedit = ${globs}`, `type = "script"\nrun = ["${NODE}", "{here}/rules/lint.mjs", "{files}"]`);
 
 /** 本机项目 + 远端项目（本机临时目录模拟）+ 提供者。engine 已启动、远端已连接。 */
-async function remoteSetup(checkToml: string, rules: Record<string, string> = { "rules/lint.mjs": LINT_JS }, opts: { connected?: boolean; git?: boolean } = {}) {
+async function remoteSetup(checkToml: string, rules: Record<string, string> = { "rules/lint.mjs": LINT_JS }, opts: { connected?: boolean; git?: boolean; homeIsCwd?: boolean } = {}) {
   const s = setup(checkToml, rules);
   const events = bus();
   const rroot = realpathSync(tempDir("rproj"));
   if (opts.git !== false) gitInit(rroot);
   mkdirSync(join(rroot, "src"), { recursive: true });
   const provider = fakeProvider(events, opts.connected === false ? { connected: false } : { connected: true, host: "moon", cwd: rroot });
+  if (opts.homeIsCwd) provider.home = rroot;
   const remote = new EventRemote(events);
   s.host.remote = remote;
   s.engine = new Engine(s.host, s.store);
@@ -513,6 +516,59 @@ console.log("审查 src/a.py（" + fp + "）"); process.exit(3);`;
     assert.match((await s.engine.turnEnd()) ?? "", /去掉 BAD/);
     assert.equal(requests, 1, "只 ping 一次");
     writeFileSync(join(s.root, "x"), "");
+  });
+});
+
+describe("远端 home 与不是项目的目录", () => {
+  /** 用户级规则集（对所有项目生效），远端连在 home（不是 git）上 */
+  async function atHome() {
+    const r = await remoteSetup(toml("logging", lintRule("tool_result", `["**/*.py"]`)), undefined, { git: false, homeIsCwd: true });
+    r.host.answers.push("确认生效");
+    await r.engine.command(`global add ${r.check}`);
+    for (let i = 0; i < 30; i++) write(r.rroot, `junk/f${i}.py`, "BAD");
+    return r;
+  }
+
+  it("连在 home 上：停下时不列出 home 的文件，编辑过的脚本照常检查", async () => {
+    const r = await atHome();
+    r.engine.toolResult("bash", { command: "ls" }, false, r.root, { sshHost: "moon" });
+    assert.equal((await remoteEdit(r, "tool.py", "BAD")), undefined);
+    assert.match((await r.engine.turnEnd()) ?? "", /tool\.py：去掉 BAD/);
+    const before = r.provider.execs.length;
+    const out = await r.engine.beforeSettle();
+    assert.equal(out.continue, false, out.message);
+    assert.equal(r.provider.execs.length, before, "停下时没有再 exec（不列出 home 的文件）");
+    assert.ok(!r.provider.execs.some((e) => /find \. /.test(e.stdin ?? "")), "从没有用 find 遍历 home");
+  });
+
+  it("在 home 上不能注册项目规则", async () => {
+    const r = await atHome();
+    const other = setup(toml("proj", lintRule("tool_result")), { "rules/lint.mjs": LINT_JS });
+    r.host.answers.push("确认生效");
+    assert.match(await r.engine.register(other.check, r.root), /^已拒绝：.*home/);
+  });
+
+  it("远端命令只把所在目录的项目标为待检查，不标整台主机", async () => {
+    const r = await remoteSetup(toml("demo", rule("check", `event = "agent_settled"\nchanged = ["src/**"]`, `type = "script"\nrun = ["${NODE}", "{here}/rules/lint.mjs", "{files}"]`)));
+    await registerRemote(r);
+    await r.engine.beforeSettle();
+    // 另一个远端项目
+    const other = realpathSync(tempDir("rproj2"));
+    gitInit(other);
+    r.provider.set({ connected: true, host: "moon", cwd: other });
+    await settle(r.engine);
+    write(r.rroot, "src/a.py", "BAD");
+    r.engine.toolResult("bash", { command: "ls" }, false, r.root, { sshHost: "moon" });
+    const out = await r.engine.beforeSettle();
+    assert.equal(out.continue, false, "命令在另一个目录执行，原项目不检查");
+  });
+
+  it("列文件超时时说清是超时，并给出处理办法", async () => {
+    const { execFailure } = await import("../src/remote.ts");
+    const msg = execFailure("列出远端文件", { exitCode: null, stdout: "", stderr: "", timedOut: true }, 60_000, "用 /check remove 移除");
+    assert.equal(msg, "列出远端文件超时（60 秒）：用 /check remove 移除");
+    assert.match(execFailure("列出远端文件", { exitCode: null, stdout: "", stderr: "", timedOut: false }, 60_000), /被终止，没有退出码/);
+    assert.match(execFailure("列出远端文件", { exitCode: 2, stdout: "", stderr: "boom", timedOut: false }, 60_000), /失败（退出码 2）：boom/);
   });
 });
 
