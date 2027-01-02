@@ -224,6 +224,26 @@ describe("注册前检查目录", () => {
   });
 });
 
+describe("清理过期的注册", () => {
+  it("会话开始时清掉已删除的项目、空记录、以及项目改成 git 仓库后留下的旧键", async () => {
+    const s = setup(toml("demo", lint(`event = "tool_result"\nedit = ["src/**"]`)), { "rules/lint.mjs": LINT_JS });
+    await registered(s);
+    const live = Object.keys(s.store.readRegistry().repos)[0] as string;
+    const record = s.store.readRegistry().repos[live] as Record<string, unknown>;
+    s.store.updateRegistry((r) => {
+      r.repos["/nonexistent/project/.git"] = { demo: record.demo } as never;
+      r.repos[s.root] = { demo: record.demo } as never; // 旧键：项目后来成了 git 仓库
+      r.repos["/tmp"] = {};
+      r.repos["ssh://moon/home/u"] = {};
+      r.repos["ssh://moon/home/u/proj/.git"] = { demo: record.demo } as never;
+    });
+    const e = new Engine(s.host, s.store);
+    await e.start(s.root, "startup");
+    assert.deepEqual(Object.keys(s.store.readRegistry().repos).sort(), [live, "ssh://moon/home/u/proj/.git"].sort());
+    assert.ok(s.host.notes.some((n) => /清掉了 2 个过期的注册/.test(n.text)), JSON.stringify(s.host.notes));
+  });
+});
+
 describe("项目副本", () => {
   const body = (extra = "") =>
     toml("research", lint(`event = "tool_result"\nedit = ["src/**"]`), `copy_to_project = true\n${extra}`);

@@ -18,6 +18,7 @@ import {
   confirm as confirmRecord,
   dropProjectCopies,
   inspectSource,
+  pruneRegistry,
   loadActive,
   projectCopyDir,
   recordPending,
@@ -282,6 +283,11 @@ export class Engine {
 
   /** 会话开始：找到项目、加载已确认的规则集、启动定时器、运行 session_start 规则。 */
   async start(cwd: string, reason: string): Promise<void> {
+    if (!this.isChild && reason === "startup") {
+      const dropped = pruneRegistry(this.store, detectProject);
+      const shown = dropped.filter((k) => !k.startsWith("ssh://"));
+      if (shown.length) this.host.notify(`pi-check：清掉了 ${shown.length} 个过期的注册（项目已删除或已改为 git 仓库）：${shown.join("、")}`, "info");
+    }
     this.setLocal(detectProject(cwd));
     this.probeRemote();
     this.reload();

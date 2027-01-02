@@ -134,10 +134,36 @@ export function removeRecord(store: Store, key: string, name: string): boolean {
     const repo = r.repos[key];
     if (repo && name in repo) {
       delete repo[name];
+      if (Object.keys(repo).length === 0) delete r.repos[key];
       found = true;
     }
   });
   return found;
+}
+
+/**
+ * 清理本机的过期注册：项目目录已经删除、没有规则集的空记录、以及同一项目的旧键
+ * （目录后来成了 git 仓库，键从目录变成 git 公共目录）。远端的键只清空记录。返回清掉的键。
+ */
+export function pruneRegistry(store: Store, detect: (dir: string) => Project): string[] {
+  /** 清掉的、原来有规则集的键（空记录悄悄清掉） */
+  const dropped: string[] = [];
+  store.updateRegistry((r) => {
+    for (const [key, repo] of Object.entries(r.repos)) {
+      if (key === USER_KEY) continue;
+      const empty = Object.keys(repo).length === 0;
+      let stale = false;
+      if (!key.startsWith("ssh://")) {
+        if (!existsSync(key)) stale = true;
+        else if (!key.endsWith("/.git") && detect(key).repoKey !== key) stale = true;
+      }
+      if (empty || stale) {
+        delete r.repos[key];
+        if (!empty) dropped.push(key);
+      }
+    }
+  });
+  return dropped;
 }
 
 /**
@@ -158,6 +184,7 @@ export function dropProjectCopies(store: Store, name: string, source: string): n
       if (key === USER_KEY) continue;
       if (repo[name]?.source === source) {
         delete repo[name];
+        if (Object.keys(repo).length === 0) delete r.repos[key];
         n++;
       }
     }
