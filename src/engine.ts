@@ -1235,63 +1235,34 @@ export class Engine {
     }
     if (conn && error) add({ group: "待你决定", status: { icon: "✗", text: "出错", tone: "error" }, label: "远端", when: conn.host, summary: "求不出远端项目", body: error, attention: true });
 
+    // 用户级规则集：对所有项目生效，只列一次；详情写明在哪些项目中生效
+    const userRecords = Object.values(this.store.repo(USER_KEY)).map((r) => ({ ...r, user: true }));
+    for (const record of userRecords) {
+      const live = scopes.filter((sc) => sc.active.get(record.name)?.record.user);
+      const shadowed = scopes.filter((sc) => this.store.repo(sc.project.repoKey)[record.name]);
+      const where_ = [
+        "范围：所有项目，本机与远端都一样",
+        ...(live.length ? ["本会话中生效于：", ...live.map((sc) => `  • ${place(sc)} ${shortHome(sc.project.root)}${sc.loose ? "（不是项目，只检查编辑过的文件）" : ""}`)] : []),
+        ...(shadowed.length ? ["被项目中的同名规则集取代：", ...shadowed.map((sc) => `  • ${place(sc)} ${shortHome(sc.project.root)}`)] : []),
+      ];
+      const { section, acts } = await this.recordSection(live[0] ?? (this.local as Scope), record, where_);
+      add({ ...section, group: "用户级 · 所有项目", when: "用户级" }, acts);
+    }
+
+    // 每个项目：只列它自己注册的规则集
     for (const scope of scopes) {
-      const records = Object.values(this.records(scope));
-      const place = scope.project.host ? `远端 ${scope.project.host}` : "本机";
+      const records = Object.values(this.store.repo(scope.project.repoKey));
+      const group = `${place(scope)} · ${shortHome(scope.project.root)}`;
       if (records.length === 0) {
-        add({ group: "规则集", status: { icon: "○", text: "没有", tone: "muted" }, label: "（没有规则）", when: place, summary: "本项目没有注册规则，pi-check 不起作用", body: `项目：${where(scope)}\n\n注册：让 agent 按 skill 调用 check_register。` });
+        // 只为当前所在的项目写一行「没有」，其他没有项目规则的位置不占行（用户级那一项已写明在哪里生效）
+        if (scope !== scopes[0] || scope.loose) continue;
+        const body = `项目：${where(scope)}\n\n注册：让 agent 按 skill 调用 check_register。${userRecords.length ? "\n上面的用户级规则集仍对这里生效。" : ""}`;
+        add({ group, status: { icon: "○", text: "没有", tone: "muted" }, label: "（没有项目规则）", summary: "本项目没有注册规则", body });
         continue;
       }
       for (const record of records) {
-        const a = scope.active.get(record.name);
-        const src = sourceState(record);
-        const pending = !record.confirmed;
-        const changed = !pending && src.kind === "changed";
-        const status = pending ? "等待确认" : src.kind === "same" ? "已生效" : src.kind === "missing" ? "已生效，来源不见了" : `skill 有改动（${src.files.length} 个文件）`;
-        let copyBad = false;
-        const lines = [`状态：${status}`, record.user ? "用户级：对所有项目生效，本机与远端都一样" : `项目：${where(scope)}`, `来源：${record.source}`];
-        if (a) {
-          lines.push("", "规则：");
-          for (const r of a.ruleSet.rules) lines.push(`  • ${r.id}　${WHEN_TEXT[r.when.event]}${r.do.type === "agent" ? " · 审查" : r.do.background ? " · 后台" : ""}　${ruleSummary(r)}`);
-          const p = a.ruleSet.protect;
-          if (p.deny.length) lines.push("", `不能编辑：${p.deny.join("、")}`);
-          if (p.ask.length) lines.push(`编辑前先问：${p.ask.join("、")}`);
-        }
-        try {
-          const copy = await scope.site.copyState(scope.project, record, this.store);
-          if (copy.kind === "differs" || copy.kind === "missing") {
-            copyBad = true;
-            lines.push("", `项目副本 checks/${record.name}/ ${copy.kind === "missing" ? "不见了" : "与已确认的规则不同"}；按 c 重新生成。`);
-          }
-        } catch (e) {
-          lines.push("", `项目副本无法检查：${(e as Error).message}`);
-        }
-        if (changed) lines.push("", "改动的文件：", ...(src.kind === "changed" ? src.files.map((f) => `  • ${f}`) : []));
-        const acts: [OverviewAction, () => Promise<boolean>][] = [];
-        if (pending || changed) acts.push([{ key: "c", label: "c 确认改动" }, async () => (await this.confirmCommand(record.name), true)]);
-        else if (copyBad) acts.push([{ key: "c", label: "c 重新生成副本" }, async () => (await this.confirmCommand(record.name), true)]);
-        const protects = a ? a.ruleSet.protect.deny.length + a.ruleSet.protect.ask.length : 0;
-        const st = pending
-          ? { icon: "◌", text: "待确认", tone: "warning" as const }
-          : changed
-            ? { icon: "↻", text: "有改动", tone: "warning" as const }
-            : src.kind === "missing" || copyBad
-              ? { icon: "!", text: "已生效", tone: "warning" as const }
-              : { icon: "✓", text: "已生效", tone: "success" as const };
-        const facts = a ? [`${a.ruleSet.rules.length} 条规则`, ...(protects ? [`${protects} 处保护`] : [])] : [];
-        const issue = pending ? "运行 c 确认后生效" : changed ? `skill 改了 ${src.kind === "changed" ? src.files.length : 0} 个文件，按 c 确认` : src.kind === "missing" ? "来源不见了，按快照执行" : copyBad ? "项目副本与规则不同，按 c 重新生成" : "";
-        add(
-          {
-            group: "规则集",
-            status: st,
-            label: record.name,
-            when: record.user ? "用户级" : place,
-            summary: [issue, ...facts].filter(Boolean).join(" · "),
-            body: lines.join("\n"),
-            ...(pending || changed || copyBad ? { attention: true } : {}),
-          },
-          acts,
-        );
+        const { section, acts } = await this.recordSection(scope, record, [`项目：${where(scope)}`]);
+        add({ ...section, group, when: "项目" }, acts);
       }
     }
 
@@ -1349,6 +1320,70 @@ export class Engine {
     return { view, run };
   }
 
+  /** 面板中一个规则集的一行与详情。where_：详情开头说明它在哪里生效的几行。 */
+  private async recordSection(scope: Scope, record: RuleSetRecord, where_: string[]): Promise<{ section: ConfirmView["sections"][number]; acts: [OverviewAction, () => Promise<boolean>][] }> {
+    const a = scope.active.get(record.name);
+    const src = sourceState(record);
+    const pending = !record.confirmed;
+    const changed = !pending && src.kind === "changed";
+    const status = pending ? "等待确认" : src.kind === "same" ? "已生效" : src.kind === "missing" ? "已生效，来源不见了" : `skill 有改动（${src.files.length} 个文件）`;
+    let copyBad = false;
+    const lines = [`状态：${status}`, ...where_, `来源：${shortHome(record.source)}`];
+    if (a) {
+      lines.push("", "规则：");
+      for (const r of a.ruleSet.rules) lines.push(`  • ${r.id}　${WHEN_TEXT[r.when.event]}${r.do.type === "agent" ? " · 审查" : r.do.background ? " · 后台" : ""}　${ruleSummary(r)}`);
+      const p = a.ruleSet.protect;
+      if (p.deny.length) lines.push("", `不能编辑：${p.deny.join("、")}`);
+      if (p.ask.length) lines.push(`编辑前先问：${p.ask.join("、")}`);
+    }
+    if (record.copyToProject) {
+      try {
+        const copy = await scope.site.copyState(scope.project, record, this.store);
+        if (copy.kind === "differs" || copy.kind === "missing") {
+          copyBad = true;
+          lines.push("", `项目副本 checks/${record.name}/ ${copy.kind === "missing" ? "不见了" : "与已确认的规则不同"}；按 c 重新生成。`);
+        }
+      } catch (e) {
+        lines.push("", `项目副本无法检查：${(e as Error).message}`);
+      }
+    }
+    if (changed) lines.push("", "改动的文件：", ...(src.kind === "changed" ? src.files.map((f) => `  • ${f}`) : []));
+    const acts: [OverviewAction, () => Promise<boolean>][] = [];
+    // 用户级的确认不依赖当前项目；项目的确认作用于这个项目（远端项目要连在那里）
+    const confirm = async () => (await (record.user ? this.confirmUserCommand(record.name) : this.confirmCommand(record.name)), true);
+    if (pending || changed) acts.push([{ key: "c", label: "c 确认改动" }, confirm]);
+    else if (copyBad) acts.push([{ key: "c", label: "c 重新生成副本" }, confirm]);
+    const protects = a ? a.ruleSet.protect.deny.length + a.ruleSet.protect.ask.length : 0;
+    const st: Status = pending
+      ? { icon: "◌", text: "待确认", tone: "warning" }
+      : changed
+        ? { icon: "↻", text: "有改动", tone: "warning" }
+        : src.kind === "missing" || copyBad
+          ? { icon: "!", text: "已生效", tone: "warning" }
+          : { icon: "✓", text: "已生效", tone: "success" };
+    const facts = a ? [`${a.ruleSet.rules.length} 条规则`, ...(protects ? [`${protects} 处保护`] : [])] : [];
+    const issue = pending ? "按 c 确认后生效" : changed ? `skill 改了 ${src.kind === "changed" ? src.files.length : 0} 个文件，按 c 确认` : src.kind === "missing" ? "来源不见了，按快照执行" : copyBad ? "项目副本与规则不同，按 c 重新生成" : "";
+    return {
+      section: {
+        status: st,
+        label: record.name,
+        summary: [issue, ...facts].filter(Boolean).join(" · "),
+        body: lines.join("\n"),
+        ...(pending || changed || copyBad ? { attention: true } : {}),
+      },
+      acts,
+    };
+  }
+
+  /** 确认用户级规则集的改动（与当前项目无关） */
+  private async confirmUserCommand(name: string): Promise<string> {
+    const record = this.store.repo(USER_KEY)[name];
+    if (!record || !this.local) return "没有这个用户级规则集";
+    const result = await this.reviewAndConfirm(this.local, record.source, { ...record, user: true });
+    this.host.notify(result, result.startsWith("已生效") ? "info" : "warning");
+    return result;
+  }
+
   private async overviewText(only?: string): Promise<void> {
     if (!this.local) return;
     const lines: string[] = [];
@@ -1358,15 +1393,23 @@ export class Engine {
     for (const s of this.remoteScopes.values()) if (s !== remote && this.hasRecords(s)) scopes.push(s);
     scopes.push(this.local);
     if (conn && error) lines.push(`远端 ${conn.host} 已连接，但求不出远端项目：${error}`);
+    const user = Object.values(this.store.repo(USER_KEY)).filter((r) => !only || r.name === only);
+    if (user.length) {
+      lines.push("【用户级 · 所有项目】");
+      for (const record of user) await this.describeRecord(this.local, { ...record, user: true }, lines);
+    }
     for (const scope of scopes) {
-      const records = Object.values(this.records(scope)).filter((r) => !only || r.name === only);
-      if (scopes.length > 1 || scope.project.host) lines.push(`【${scope.project.host ? "远端" : "本机"}】${where(scope)}`);
+      const records = Object.values(this.store.repo(scope.project.repoKey)).filter((r) => !only || r.name === only);
+      if (records.length === 0 && (only || scope !== this.local)) continue;
+      lines.push(`【${scope.project.host ? "远端" : "本机"}】${where(scope)}`);
       if (records.length === 0) {
-        lines.push(only ? `没有名为 ${only} 的规则集。` : "本项目没有注册规则，pi-check 不起作用。");
+        lines.push("本项目没有注册项目规则。");
         continue;
       }
       for (const record of records) await this.describeRecord(scope, record, lines);
     }
+    if (only && !user.length && !scopes.some((sc) => this.store.repo(sc.project.repoKey)[only])) lines.push(`没有名为 ${only} 的规则集。`);
+    if (!only && !user.length && scopes.every((sc) => !Object.keys(this.store.repo(sc.project.repoKey)).length)) lines.push("没有登记任何规则，pi-check 不起作用。");
     const requests = this.pendingRequests();
     if (requests.length) lines.push("", `待你决定的请求：${requests.length} 个，处理：/check requests`);
     const tasks = this.tasks.list();
@@ -1810,7 +1853,9 @@ export class Engine {
 
   private async reportStaleness(scope: Scope): Promise<void> {
     const at = scope.project.host ? `（${where(scope)}）` : "";
-    for (const record of Object.values(this.records(scope))) {
+    // 用户级规则集只在本机项目开会话时提醒一次，不随每个远端项目重复
+    const records = scope === this.local ? this.records(scope) : this.store.repo(scope.project.repoKey);
+    for (const record of Object.values(records)) {
       if (!record.confirmed) {
         this.tellUser(`规则集 ${record.name} 等待确认${at}`, `运行 /check confirm ${record.name} 后生效。`, "info");
         continue;
@@ -2074,6 +2119,17 @@ export class Engine {
 
 function sameArgs(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+/** 作用域所在的位置：本机、远端 <主机> */
+function place(scope: Scope): string {
+  return scope.project.host ? `远端 ${scope.project.host}` : "本机";
+}
+
+/** 本机 home 下的路径写成 ~/…（远端路径原样） */
+function shortHome(p: string): string {
+  const home = homedir();
+  return p === home ? "~" : p.startsWith(`${home}/`) ? `~${p.slice(home.length)}` : p;
 }
 
 function elapsedShort(since: Date): string {

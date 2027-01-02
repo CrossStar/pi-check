@@ -130,7 +130,7 @@ abstract class ListDetailComponent implements Component {
 
     // 列表：状态列、名称、时机或范围、说明
     const statusW = view.sections.some((x) => x.status) ? Math.max(...view.sections.map((x) => (x.status ? visibleWidth(`${x.status.icon} ${x.status.text}`) : 0))) : 0;
-    const labelW = Math.min(24, Math.max(visibleWidth(view.columns?.[statusW ? 1 : 0] ?? ""), ...view.sections.map((x) => visibleWidth(x.label))));
+    const labelW = Math.min(30, Math.max(visibleWidth(view.columns?.[statusW ? 1 : 0] ?? ""), ...view.sections.map((x) => visibleWidth(x.label))));
     const whenW = Math.min(16, Math.max(visibleWidth(view.columns?.[statusW ? 2 : 1] ?? ""), ...view.sections.map((x) => visibleWidth(x.when ?? ""))));
     const rowsOut: { line: string; index?: number }[] = [];
     let lastGroup: string | undefined;

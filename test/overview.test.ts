@@ -73,6 +73,27 @@ describe("/check 面板", () => {
     assert.ok(!live?.sections.some((x) => x.group === "运行中"));
   });
 
+  it("用户级规则集只列一次，写明在哪些项目中生效；项目分组只列项目自己的规则集", async () => {
+    const s = await ready();
+    const { write: w } = await import("./helpers.ts");
+    const { tempDir } = await import("./helpers.ts");
+    const skill = tempDir("uskill");
+    w(skill, "check/check.toml", toml("logging", rule("lint", `event = "tool_result"\nedit = ["**/*.py"]`, `type = "script"\nrun = ["${NODE}", "-e", "0"]`)));
+    s.host.answers.push("确认生效");
+    await s.engine.command(`global add ${skill}/check`);
+    const views: ConfirmView[] = [];
+    s.host.showOverview = async (view) => (views.push(view), { action: "close" });
+    await s.engine.command("");
+    const v = views[0] as ConfirmView;
+    const logging = v.sections.filter((x) => x.label === "logging");
+    assert.equal(logging.length, 1);
+    assert.equal(logging[0]?.group, "用户级 · 所有项目");
+    assert.match(logging[0]?.body ?? "", /本会话中生效于：\n  • 本机 /);
+    const research = v.sections.find((x) => x.label === "research");
+    assert.match(research?.group ?? "", /^本机 · /);
+    assert.equal(research?.when, "项目");
+  });
+
   it("没有 TUI 面板时退回纯文本记录", async () => {
     const s = await ready();
     await s.engine.command("");
